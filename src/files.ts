@@ -1,6 +1,6 @@
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { ChefInputError } from "./errors.ts";
+import { ChefInputError, errorMessage } from "./errors.ts";
 import { normaliseEncoding } from "./execute.ts";
 import type { EncodedOutput, InputEncoding } from "./protocol.ts";
 
@@ -12,10 +12,16 @@ export type SavedOutput = EncodedOutput & {
   byteLength?: number;
 };
 
+export type FileFailure = {
+  inputPath: string;
+  error: string;
+};
+
 export type FolderOutput = {
   inputPath: string;
   outputPath?: string;
   files: SavedOutput[];
+  failures?: FileFailure[];
   truncated?: boolean;
   remainingFiles?: number;
 };
@@ -108,24 +114,35 @@ export async function runAcrossInput(spec: {
     const allFiles = await filesIn(inputPath);
     const deadline = Date.now() + folderBudgetMs();
     const files: SavedOutput[] = [];
+    const failures: FileFailure[] = [];
     let processed = 0;
     while (processed < allFiles.length && Date.now() < deadline) {
       const file = allFiles[processed];
-      const result = await runBytes(await readFile(file.absolute), spec.run);
-      const destination = outputPath ? path.join(outputPath, file.relative) : undefined;
-      const byteLength = destination ? await writeRaw(result, destination) : undefined;
-      files.push({
-        ...result,
-        inputPath: file.absolute,
-        outputPath: destination,
-        byteLength,
-      });
+      try {
+        const result = await runBytes(await readFile(file.absolute), spec.run);
+        const destination = outputPath ? path.join(outputPath, file.relative) : undefined;
+        const byteLength = destination ? await writeRaw(result, destination) : undefined;
+        files.push({
+          ...result,
+          inputPath: file.absolute,
+          outputPath: destination,
+          byteLength,
+        });
+      } catch (error) {
+        // A bad request, such as an unknown operation, would fail on every file.
+        if (error instanceof ChefInputError) throw error;
+        failures.push({ inputPath: file.absolute, error: errorMessage(error) });
+      }
       processed += 1;
     }
     const remainingFiles = allFiles.length - processed;
-    return remainingFiles > 0
-      ? { inputPath, outputPath, files, truncated: true, remainingFiles }
-      : { inputPath, outputPath, files };
+    return {
+      inputPath,
+      outputPath,
+      files,
+      ...(failures.length > 0 ? { failures } : {}),
+      ...(remainingFiles > 0 ? { truncated: true, remainingFiles } : {}),
+    };
   }
 
   if (!info.isFile()) throw new ChefInputError(`Input path is not a file or folder: ${inputPath}`);

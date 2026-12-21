@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { shutdownWorkers } from "../src/execute.ts";
@@ -103,6 +104,35 @@ describe("file input and output", { concurrency: 1 }, () => {
       assert.equal(readFileSync(path.join(outputPath, "one.txt"), "utf8"), "one");
       assert.equal(readFileSync(path.join(outputPath, "nested", "two.txt"), "utf8"), "two");
       assert.equal(baked.truncated, undefined);
+    } finally {
+      await connected.close();
+    }
+  });
+
+  test("one failing file is reported and the rest of the folder still runs", { timeout: 180_000 }, async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cyberchef-folder-bad-"));
+    const inputPath = path.join(dir, "in");
+    const outputPath = path.join(dir, "out");
+    mkdirSync(inputPath, { recursive: true });
+    writeFileSync(path.join(inputPath, "a.gz"), gzipSync("one"));
+    writeFileSync(path.join(inputPath, "b.txt"), "not gzip");
+    writeFileSync(path.join(inputPath, "c.gz"), gzipSync("two"));
+    const connected = await session();
+    try {
+      const baked = await callJson(connected.client, "run_operation", { name: "Gunzip", inputPath, outputPath });
+      const files = baked.files as { inputPath: string; output: string }[];
+      assert.deepEqual(files.map((file) => file.output), ["one", "two"]);
+      const failures = baked.failures as { inputPath: string; error: string }[];
+      assert.deepEqual(failures.map((failure) => path.basename(failure.inputPath)), ["b.txt"]);
+      assert.match(failures[0]?.error ?? "", /invalid file signature/);
+      assert.equal(baked.truncated, undefined);
+      assert.deepEqual(readdirSync(outputPath).sort(), ["a.gz", "c.gz"]);
+
+      const unknown = await connected.client.callTool({
+        name: "run_operation",
+        arguments: { name: "Not A Real Operation", inputPath },
+      });
+      assert.equal(unknown.isError, true);
     } finally {
       await connected.close();
     }
