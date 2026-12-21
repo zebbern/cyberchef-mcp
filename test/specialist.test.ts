@@ -3,7 +3,7 @@ import { after, describe, test } from "node:test";
 import { ChefCancelledError, ChefInputError, ChefTimeoutError, ChefWorkerError } from "../src/errors.ts";
 import { shutdownWorkers } from "../src/execute.ts";
 import type { EncodedOutput, InputEncoding, RecipeStep } from "../src/protocol.ts";
-import { findCrib, ladder, order, runLadder, type LadderRunners } from "../src/specialist.ts";
+import { findCrib, ladder, order, runLadder, xorKeysFor, type LadderRunners } from "../src/specialist.ts";
 
 after(shutdownWorkers);
 
@@ -162,13 +162,19 @@ describe("specialist ladder", { concurrency: 1 }, () => {
     assert.deepEqual(seen, ["0/3 Magic", "1/3 From Base64", "2/3 From Base32"]);
   });
 
-  test("results are ordered crib, sensible, guess, rest, and a clearly English guess moves up", () => {
-    const item = (start: string, kind: "crib" | "sensible" | "guess" | "rest", score: number) => (
-      { recipe: [{ op: start }], start, isText: true, kind, score }
+  test("results are ordered crib, sensible, guess, rest", () => {
+    const item = (start: string, kind: "crib" | "sensible" | "guess" | "rest", score: number, ...steps: string[]) => (
+      { recipe: steps.map((op) => ({ op })), start, isText: true, kind, score }
     );
     const starts = (...items: ReturnType<typeof item>[]) => order(items).map((entry) => entry.start);
-    assert.deepEqual(starts(item("d", "rest", 0), item("c", "guess", -3), item("b", "sensible", -3), item("a", "crib", -9)), ["a", "b", "c", "d"]);
-    assert.deepEqual(starts(item("noise", "sensible", -4.5), item("prose", "guess", -2.7)), ["prose", "noise"]);
+    assert.deepEqual(starts(
+      item("d", "rest", 0), item("c", "guess", -3, "XOR"), item("b", "sensible", -3, "From Hex"), item("a", "crib", -9),
+    ), ["a", "b", "c", "d"]);
+    // A key for the raw input proves nothing against a real decoder. A key for what the decoder gave does.
+    const noise = item("noise", "sensible", -4.5, "From Hex");
+    assert.deepEqual(starts(noise, item("prose", "guess", -2.7, "XOR")), ["noise", "prose"]);
+    assert.deepEqual(starts(noise, item("prose", "guess", -2.7, "From Hex", "XOR")), ["prose", "noise"]);
+    assert.deepEqual(starts(item("noise", "sensible", -4.5, "From HTML Entity"), item("prose", "guess", -2.7, "ROT13")), ["prose", "noise"]);
     assert.deepEqual(starts(item("same", "sensible", -3), item("same", "guess", -3)), ["same"]);
   });
 
@@ -177,6 +183,21 @@ describe("specialist ladder", { concurrency: 1 }, () => {
     assert.equal(await findCrib(["nope", "FLAG{HI}"], "flag\\{[a-z]+\\}"), 1);
     assert.equal(await findCrib(["nope"], "flag{"), -1);
     assert.equal(await findCrib(["flag{hi}"], "   "), -1);
+  });
+
+  test("XOR keys are found from a crib anywhere in the data, ignoring case", () => {
+    const data = Buffer.from(`${"filler ".repeat(20_000)}the CAFÉ is shut`).map((byte) => byte ^ 0x5a);
+    assert.ok(xorKeysFor("the caf", Buffer.from(data)).includes(0x5a));
+    assert.ok(xorKeysFor("CAFÉ", Buffer.from(data)).includes(0x5a));
+    assert.deepEqual(xorKeysFor("not in there", Buffer.from(data)), []);
+  });
+
+  test("a prefix that unpacks several files is an error", async () => {
+    const two = [{ name: "a", output: "1", encoding: "utf8" as const }, { name: "b", output: "2", encoding: "utf8" as const }];
+    await assert.rejects(
+      () => runLadder({ input: "x", inputEncoding: "utf8", prefix: [{ op: "Unzip" }] }, runners({ bake: async () => ({ ...text(""), files: two }) })),
+      (error) => error instanceof ChefInputError && /prefix gives 2 files/.test(error.message),
+    );
   });
 
   test("a backtracking crib regex is capped and misses", async () => {

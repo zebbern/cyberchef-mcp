@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { after, describe, test } from "node:test";
-import { bake, shutdownWorkers } from "../src/execute.ts";
+import { deflateRawSync } from "node:zlib";
+import { bake, runOperation, shutdownWorkers } from "../src/execute.ts";
 import { cribPattern, magic, readReport } from "../src/magic.ts";
 import type { RecipeStep } from "../src/protocol.ts";
 import { specialist } from "../src/specialist.ts";
@@ -53,6 +55,38 @@ describe("decoding unknown data", { concurrency: 1 }, () => {
   test("magic returns all of a long text, not CyberChef's 100-character sample", { timeout: 60_000 }, async () => {
     const plain = "All of this has to come back. ".repeat(200);
     assert.equal((await magic(Buffer.from(plain).toString("base64"))).output, plain);
+  });
+
+  test("random data does not hang Magic or Raw Inflate", { timeout: 60_000 }, async () => {
+    // CyberChef's inflate looped forever on about one in five of these.
+    const started = Date.now();
+    for (let index = 0; index < 25; index += 1) {
+      const block = (part: number) => createHash("sha512").update(`${index} ${part}`).digest();
+      const noise = Buffer.concat(Array.from({ length: 32 }, (_, part) => block(part))).toString("base64");
+      await magic(noise, { inputEncoding: "base64", timeoutMs: 20_000 });
+      await runOperation("Raw Inflate", noise, "base64").catch((error: Error) => assert.match(error.message, /not raw deflate/));
+    }
+    assert.ok(Date.now() - started < 30_000);
+    const text = Array.from({ length: 400 }, (_, index) => createHash("md5").update(String(index)).digest("hex")).join("\n");
+    assert.equal((await magic(deflateRawSync(text).toString("base64"))).output, text);
+  });
+
+  test("a crib is found however late it comes", { timeout: 60_000 }, async () => {
+    const plain = `${"nothing to see here, ".repeat(1_200)}flag{l4te}`;
+    const input = Buffer.from(plain).map((byte) => byte ^ 0x5a);
+    for (const crib of ["flag{", "flag\\{\\w+\\}"]) {
+      const result = await specialist(Buffer.from(input).toString("base64"), { inputEncoding: "base64", crib });
+      assert.equal(result.output, plain, crib);
+    }
+  });
+
+  test("a letter-frequency guess does not replace a real decoding", { timeout: 60_000 }, async () => {
+    for (const plain of ["Hello", "Meet at pier 39", "the meeting is moved to thursday"]) {
+      const codes = [...Buffer.from(plain)].join(" ");
+      const result = await specialist(codes);
+      assert.equal(result.output, plain);
+      assert.deepEqual(result.recipe?.map((step) => step.op), ["From Decimal"]);
+    }
   });
 
   test("candidates are other readable results, not repeats of the answer", { timeout: 60_000 }, async () => {

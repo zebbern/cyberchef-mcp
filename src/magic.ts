@@ -1,5 +1,5 @@
 import { bake, magicReport, type JobOptions, type MagicSettings } from "./execute.ts";
-import { ChefOperationError } from "./errors.ts";
+import { ChefInputError, ChefOperationError } from "./errors.ts";
 import type { EncodedOutput, InputEncoding, RecipeStep } from "./protocol.ts";
 import { isReadable } from "./text.ts";
 
@@ -89,6 +89,52 @@ export function makesSense(finding: Finding): boolean {
   return Boolean(finding.fileType) || (finding.isText && isReadable(finding.start));
 }
 
+/** Decoders of data that is encoded as a whole, so what they give replaces it. */
+const WHOLE_DATA = new Set([
+  "From Base64", "From Base32", "From Base58", "From Base85", "From Hex", "From Hexdump", "From Modhex", "From Binary",
+  "From Octal", "From Decimal", "From Morse Code", "Decode text", "Gunzip", "Zlib Inflate", "Raw Inflate",
+  "Bzip2 Decompress", "Unzip", "Untar",
+]);
+
+/** These undo escapes inside the data. JSON, HTML and URLs need theirs to mean the same thing. */
+const ESCAPES = new Set(["URL Decode", "From HTML Entity", "From Quoted Printable", "Unescape Unicode Characters"]);
+const HAS_SYNTAX = /^\s*(?:[[{<]|[a-z][a-z\d+.-]*:\/\/)/i;
+
+/** These describe or shorten data that is already decoded. */
+const REPORTS = /^(?:Strip|Parse|PEM to|JWK to|Public Key from|From UNIX Timestamp)\b/;
+
+/** True when the steps only undid escapes, so the data is mostly what it was. */
+export function onlyUnescapes(recipe: RecipeStep[]): boolean {
+  return recipe.every((step) => ESCAPES.has(step.op));
+}
+
+function extendsRecipe(longer: Finding, shorter: Finding): boolean {
+  const steps = shorter.recipe.length;
+  return longer.recipe.length > steps && JSON.stringify(longer.recipe.slice(0, steps)) === JSON.stringify(shorter.recipe);
+}
+
+function takesOffLayer(from: Finding, to: Finding): boolean {
+  if (!extendsRecipe(to, from) || !makesSense(to)) return false;
+  // A few readable bytes also come out of a wrong decoder.
+  if (!to.fileType && to.start.length < 8 && !/^[\p{L}\p{N}]+$/u.test(to.start)) return false;
+  const last = to.recipe.at(-1)!.op;
+  return WHOLE_DATA.has(last) || (ESCAPES.has(last) && !HAS_SYNTAX.test(from.start));
+}
+
+/**
+ * The data itself. Magic's own favourite can be one step short of it, such as the gzip file
+ * or the Base64 text inside Base64, or one step past it, such as JSON without its escapes.
+ */
+export function innermost(findings: Finding[], from: Finding): Finding {
+  const last = from.recipe.at(-1)?.op ?? "";
+  const before = findings.find((finding) => (
+    finding.recipe.length > 0 && finding.recipe.length === from.recipe.length - 1 && extendsRecipe(from, finding) && makesSense(finding)
+  ));
+  if (before && (REPORTS.test(last) || (ESCAPES.has(last) && HAS_SYNTAX.test(before.start)))) return innermost(findings, before);
+  const inner = findings.find((finding) => takesOffLayer(from, finding));
+  return inner ? innermost(findings, inner) : from;
+}
+
 function toCandidate({ recipe, start, isText, fileType, language }: Finding): Candidate {
   return {
     recipe,
@@ -115,7 +161,8 @@ export async function present(
     try {
       result = await bakeRecipe(finding.recipe);
     } catch (error) {
-      if (error instanceof ChefOperationError) continue;
+      // Magic can suggest a step that this server does not run.
+      if (error instanceof ChefOperationError || error instanceof ChefInputError) continue;
       throw error;
     }
     return {
@@ -147,6 +194,7 @@ export async function magic(
   const decodings = findings.filter((finding) => finding.recipe.length > 0);
   // Magic has already dropped every result the crib is not in.
   const best = crib ? decodings : decodings.filter(makesSense);
+  if (best[0] && !crib) best.unshift(innermost(decodings, best[0]));
   const result = await present(decodings, best, (recipe) => bake(input, recipe, inputEncoding, { signal }));
   if (result.decoded) return crib ? { ...result, matchedCrib: true } : result;
 

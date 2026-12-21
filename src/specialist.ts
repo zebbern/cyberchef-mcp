@@ -10,7 +10,7 @@ import {
 } from "./errors.ts";
 import { bake, bakeTimeoutMs, magicReport, magicTimeoutMs, type MagicSettings } from "./execute.ts";
 import type { Progress } from "./files.ts";
-import { cribPattern, makesSense, present, readReport, type DecodeResult, type Finding } from "./magic.ts";
+import { cribPattern, innermost, makesSense, onlyUnescapes, present, readReport, type DecodeResult, type Finding } from "./magic.ts";
 import type { EncodedOutput, InputEncoding, RecipeStep } from "./protocol.ts";
 import { positiveEnv } from "./settings.ts";
 import { englishScore, isReadable } from "./text.ts";
@@ -59,7 +59,23 @@ const BRUTE_OPERATIONS: { op: string; line: RegExp; undo: (key: string) => Recip
   },
 ];
 
-const BRUTE_SAMPLE_BYTES = 1_000;
+const GUESS_SAMPLE_BYTES = 1_000;
+/** CyberChef prints the sample once per key, and takes over 100 ms per key for 100 KB. */
+const REGEX_SAMPLE_BYTES = 10_000;
+const CRIB_SEARCH_BYTES = 1_000_000;
+
+function isHex(text: string): boolean {
+  return /^(?:(?:0x|\\x)?(?:[0-9a-f]{2})+[\s,;:]*)+$/i.test(text.trim());
+}
+
+/** Malware and CTF data is often XORed first and written as text after, so the keys are tried under these too. */
+const WRAPPERS: Record<string, (text: string) => boolean> = {
+  "From Hex": isHex,
+  "From Base64": (text) => /^[A-Za-z0-9+/_=\s-]+$/.test(text) && !isHex(text),
+};
+
+/** Digits, hex and escapes are an encoding, and a key that turns them into words is a coincidence. */
+const ENCODED_DIGITS = /^[\s0-9a-fxu%\\&#;:,.=+_-]*$/i;
 
 /** See englishScore. Among 255 keys, one always makes a short string look like words. */
 const ENGLISH_ENOUGH = -3.1;
@@ -144,25 +160,84 @@ function restoreWhitespace(text: string): string {
   return text.replace(/[\ue009-\ue010]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xe000));
 }
 
-async function bruteFindings(op: string, report: string, stage: Stage, crib: string): Promise<Ranked[]> {
+type Key = { step: RecipeStep; text: string };
+
+function readKeys(op: string, report: string): Key[] {
   const { line, undo } = BRUTE_OPERATIONS.find((entry) => entry.op === op)!;
-  const keys = report.split("\n").flatMap((text) => {
+  return report.split("\n").flatMap((text) => {
     const match = line.exec(text);
     return match ? [{ step: undo(match[1]!), text: restoreWhitespace(match[2]!) }] : [];
   });
-  const ranked = ({ step, text }: (typeof keys)[number], kind: Ranked["kind"]): Ranked => (
-    { recipe: [step], start: text.slice(0, 100), isText: true, kind, score: englishScore(text) }
-  );
-  if (crib) {
-    const index = await findCrib(keys.map((key) => key.text), crib);
-    return index >= 0 ? [ranked(keys[index]!, "crib")] : [];
-  }
-  const before = stage.encoding === "utf8" ? englishScore(stage.input.slice(0, BRUTE_SAMPLE_BYTES)) : Number.NEGATIVE_INFINITY;
-  const best = keys
-    .filter((key) => key.text.length >= SHORTEST_GUESS && isReadable(key.text))
-    .map((key) => ranked(key, "guess"))
+}
+
+function mostEnglish(keys: Key[], kind: Ranked["kind"]): Ranked | undefined {
+  return keys
+    .map(({ step, text }): Ranked => ({ recipe: [step], start: text.slice(0, 100), isText: true, kind, score: englishScore(text) }))
     .sort((left, right) => right.score - left.score)[0];
-  return best && best.score > ENGLISH_ENOUGH && best.score > before + ENGLISH_MARGIN ? [best] : [];
+}
+
+function guessKey(keys: Key[], stage: Stage): Ranked | undefined {
+  const text = stage.encoding === "utf8" ? stage.input.slice(0, GUESS_SAMPLE_BYTES) : undefined;
+  if (text !== undefined && ENCODED_DIGITS.test(text)) return undefined;
+  const before = text === undefined ? Number.NEGATIVE_INFINITY : englishScore(text);
+  const best = mostEnglish(keys.filter((key) => key.text.length >= SHORTEST_GUESS && isReadable(key.text)), "guess");
+  return best && best.score > ENGLISH_ENOUGH && best.score > before + ENGLISH_MARGIN ? best : undefined;
+}
+
+type Crib = { text: string; pattern: string };
+
+/** XOR keys of one byte that put the crib somewhere in the data, ignoring case. */
+export function xorKeysFor(crib: string, data: Buffer): number[] {
+  const fold = (byte: number) => (byte >= 0x41 && byte <= 0x5a ? byte + 32 : byte);
+  const wanted = [...Buffer.from(crib)].map(fold);
+  const keys: number[] = [];
+  for (let key = 1; key < 256; key += 1) {
+    // Folding once per key and byte value keeps the inner loop to one lookup.
+    const plain = Uint8Array.from({ length: 256 }, (_, byte) => fold(byte ^ key));
+    for (let start = 0; start + wanted.length <= data.length; start += 1) {
+      let at = 0;
+      while (at < wanted.length && plain[data[start + at]!] === wanted[at]) at += 1;
+      if (at < wanted.length) continue;
+      keys.push(key);
+      break;
+    }
+  }
+  return keys;
+}
+
+function xorKeys(crib: string, stage: Stage): Key[] {
+  const data = bytesOf(stage).subarray(0, CRIB_SEARCH_BYTES);
+  const { undo } = BRUTE_OPERATIONS.find((entry) => entry.op === "XOR Brute Force")!;
+  return xorKeysFor(crib, data).map((key) => ({
+    step: undo(key.toString(16).padStart(2, "0")),
+    text: Buffer.from(data.subarray(0, GUESS_SAMPLE_BYTES).map((byte) => byte ^ key)).toString("utf8"),
+  }));
+}
+
+async function bruteForce(
+  op: string,
+  stage: Stage,
+  crib: Crib | undefined,
+  run: (recipe: RecipeStep[]) => Promise<EncodedOutput>,
+): Promise<Ranked[]> {
+  const keysOf = async (args: Record<string, unknown>) => readKeys(op, (await run([{ op, args }])).output);
+  if (!crib) {
+    const guess = guessKey(await keysOf({ "Sample length": GUESS_SAMPLE_BYTES }), stage);
+    return guess ? [guess] : [];
+  }
+  // CyberChef prints only the amounts that give the crib, so this one can cover all of the data.
+  const matching = mostEnglish(op === "XOR Brute Force" ? xorKeys(crib.text, stage) : await keysOf({
+    "Sample length": CRIB_SEARCH_BYTES,
+    "Crib (known plaintext string)": crib.text.replaceAll("\\", "\\\\"),
+  }), "crib");
+  if (matching) return [matching];
+  if (!/[\\^$.*+?()[\]{}|]/.test(crib.text)) return [];
+  const keys = await keysOf({ "Sample length": REGEX_SAMPLE_BYTES });
+  const index = await findCrib(keys.map((key) => key.text), crib.pattern);
+  if (index >= 0) return [mostEnglish([keys[index]!], "crib")!];
+  const guess = guessKey(keys, stage);
+  if (!guess || await findCrib([(await run(guess.recipe)).output], crib.pattern) < 0) return [];
+  return [{ ...guess, kind: "crib" }];
 }
 
 function magicFinding(report: string, crib: string, changed: boolean): Ranked[] {
@@ -172,8 +247,12 @@ function magicFinding(report: string, crib: string, changed: boolean): Ranked[] 
   if (crib) return [{ ...findings[0]!, kind: "crib", score: 0 }];
   const sensible = findings.filter(makesSense);
   const best = sensible.find((finding) => finding.recipe.length > 0) ?? sensible[0];
-  const chosen = best ?? findings[0]!;
+  const chosen = best ? innermost(findings, best) : findings[0]!;
   return [{ ...chosen, kind: best ? "sensible" : "rest", score: englishScore(chosen.start) }];
+}
+
+function startsWith(recipe: RecipeStep[], first: RecipeStep[]): boolean {
+  return first.every((step, index) => recipe[index]?.op === step.op);
 }
 
 /** Best first. Within a kind, the attempts already run from likely to unlikely. */
@@ -181,8 +260,13 @@ export function order(items: Ranked[]): Ranked[] {
   const of = (kind: Ranked["kind"]) => items.filter((item) => item.kind === kind);
   const sensible = of("sensible");
   const guesses = of("guess").toSorted((left, right) => right.score - left.score);
-  // Data under an XOR key can be readable without making sense. English under a guessed key does.
-  const guessWins = guesses.length > 0 && guesses[0]!.score > (sensible[0]?.score ?? Number.NEGATIVE_INFINITY) + ENGLISH_MARGIN;
+  const [guess, decoding] = [guesses[0], sensible[0]];
+  // Data under an XOR key can be readable without making sense. English under a guessed key
+  // does, but a key for the raw input is no reason to drop what a real decoder gave.
+  const guessWins = guess !== undefined && (decoding === undefined || (
+    guess.score > decoding.score + ENGLISH_MARGIN
+    && (startsWith(guess.recipe, decoding.recipe) || onlyUnescapes(decoding.recipe))
+  ));
   const starts = new Set<string>();
   return [...of("crib"), ...(guessWins ? [...guesses, ...sensible] : [...sensible, ...guesses]), ...of("rest")]
     .filter((item) => !starts.has(item.start) && starts.add(item.start));
@@ -198,6 +282,7 @@ export async function runLadder(request: LadderRequest, runners: LadderRunners):
     languageSupport: request.languageSupport ?? false,
     crib,
   };
+  const cribText = crib ? { text: request.crib!, pattern: crib } : undefined;
   const attempts = ladder(prefix).slice(0, request.maxAttempts);
   const now = request.now ?? Date.now;
   const deadline = now() + (request.timeoutMs ?? positiveEnv("CYBERCHEF_SPECIALIST_TIMEOUT_MS", 180_000));
@@ -205,7 +290,13 @@ export async function runLadder(request: LadderRequest, runners: LadderRunners):
   const asStage = (result: EncodedOutput): Stage => ({ input: result.output, encoding: result.encoding });
 
   let stage: Stage = { input: request.input, encoding: request.inputEncoding };
-  if (prefix.length > 0) stage = asStage(await runners.bake(stage.input, prefix, stage.encoding, left(bakeTimeoutMs())));
+  if (prefix.length > 0) {
+    const result = await runners.bake(stage.input, prefix, stage.encoding, left(bakeTimeoutMs()));
+    if (result.files) {
+      throw new ChefInputError(`prefix gives ${result.files.length} files. Save them with bake and outputPath, then pass one as inputPath.`);
+    }
+    stage = asStage(result);
+  }
 
   const found: Ranked[] = [];
   const failures: string[] = [];
@@ -219,10 +310,11 @@ export async function runLadder(request: LadderRequest, runners: LadderRunners):
     const steps = [...prefix];
     let source = stage;
     let findings: Ranked[];
+    const brute = (name: string, from: Stage) => bruteForce(name, from, cribText, (recipe) => (
+      runners.bake(from.input, recipe, from.encoding, left(bakeTimeoutMs()))
+    ));
     if (BRUTE_OPERATIONS.some((entry) => entry.op === op)) {
-      const recipe = [{ op: op!, args: { "Sample length": BRUTE_SAMPLE_BYTES } }];
-      const report = await runners.bake(stage.input, recipe, stage.encoding, left(bakeTimeoutMs()));
-      findings = await bruteFindings(op!, report.output, stage, crib);
+      findings = await brute(op!, stage);
     } else {
       if (op) {
         const before = bytesOf(stage);
@@ -245,6 +337,9 @@ export async function runLadder(request: LadderRequest, runners: LadderRunners):
       findings = magicFinding(report.output, crib, steps.length > 0);
       if (op && findings[0]?.kind === "sensible" && !findings[0].fileType && findings[0].start.length < SHORTEST_FORCED) {
         findings[0].kind = "rest";
+      }
+      if (op && stage.encoding === "utf8" && WRAPPERS[op]?.(stage.input) && !(crib && findings.length > 0)) {
+        for (const entry of BRUTE_OPERATIONS) findings.push(...await brute(entry.op, source));
       }
     }
     return findings.map((finding) => ({ ...finding, recipe: [...steps, ...finding.recipe] }));
