@@ -130,8 +130,11 @@ function coerceToggle(where: string, spec: ChefArg, given: unknown): { option: s
   const shape = `{ "option": ${options.map((option) => JSON.stringify(option)).join(" | ")}, "string": "..." }`;
   let option = options[0] ?? "";
   let text = given;
-  if (given && typeof given === "object") {
-    const record = given as { option?: unknown; string?: unknown };
+  // As JSON text, { "option": "UTF8", "string": "x" } would otherwise be taken as the key itself.
+  const parsed = parseJsonText(given);
+  const isKey = parsed !== null && typeof parsed === "object" && (typeof given === "object" || ("option" in parsed && "string" in parsed));
+  if (isKey) {
+    const record = parsed as { option?: unknown; string?: unknown };
     // { "option": "UTF8", "value": "secret" } would otherwise run with an empty key.
     if (Object.keys(record).some((key) => key !== "option" && key !== "string") || record.string === undefined) {
       throw new ChefInputError(`${where} must be ${shape}.`);

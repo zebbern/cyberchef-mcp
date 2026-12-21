@@ -51,6 +51,9 @@ describe("arguments", { concurrency: 1 }, () => {
     assert.throws(() => resolve("AES Decrypt", { Key: { option: "Base64", string: "a b!" } }), /Key is not valid Base64/);
     assert.deepEqual(resolve("AES Decrypt", { Key: { option: "utf8", string: "my secret" } })[0], { option: "UTF8", string: "my secret" });
     assert.deepEqual(resolve("AES Decrypt", { Key: "00:11 0x22" })[0], { option: "Hex", string: "00:11 0x22" });
+    const Passphrase = { option: "Latin1", string: "my secret" };
+    assert.deepEqual(resolve("Derive PBKDF2 key", { Passphrase: JSON.stringify(Passphrase) })[0], Passphrase);
+    assert.deepEqual(resolve("Derive PBKDF2 key", { Passphrase: '{"pin":1}' })[0], { option: "UTF8", string: '{"pin":1}' });
     // A misspelt field would leave the key empty.
     for (const Key of [{ option: "UTF8", value: "secret" }, { option: "UTF8" }, { option: "UTF8", string: "a", encoding: "x" }]) {
       assert.throws(() => resolve("AES Decrypt", { Key }), /Key must be \{ "option": "Hex" \| .*"string": "\.\.\." \}/);
