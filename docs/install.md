@@ -1,6 +1,6 @@
 # Install
 
-Node.js 24 or 25.
+Node.js 24, 25, or 26.
 
 **Claude Code:**
 
@@ -23,7 +23,7 @@ codex mcp add cyberchef -- npx -y @zebbern/cyberchef
 }
 ```
 
-This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` keeps Networking operations listed and refuses to run them. The other values are the defaults.
+This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` refuses the two operations that use the network. The other values are the defaults.
 
 ```json
 "cyberchef": {
@@ -31,9 +31,11 @@ This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` 
   "args": ["-y", "@zebbern/cyberchef"],
   "env": {
     "CYBERCHEF_ALLOW_NETWORK": "false",
+    "CYBERCHEF_MAX_OUTPUT_CHARS": "20000",
     "CYBERCHEF_TIMEOUT_MS": "30000",
     "CYBERCHEF_MAGIC_TIMEOUT_MS": "60000",
     "CYBERCHEF_SPECIALIST_TIMEOUT_MS": "180000",
+    "CYBERCHEF_FOLDER_TIMEOUT_MS": "600000",
     "CYBERCHEF_RECIPE_PATH": "~/.cyberchef/recipes.json"
   }
 }

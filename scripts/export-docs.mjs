@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { describeOperation, searchOperations } from "../src/catalog.ts";
+import { describeOperation, loadCatalog } from "../src/catalog.ts";
 import { shutdownWorkers } from "../src/execute.ts";
 import { createChefServer } from "../src/server.ts";
 
@@ -37,27 +37,14 @@ writeJson("tools.json", {
     name: "cc_<slug>",
     addedBy: ["enable_category", "enable_operations"],
     removedBy: ["disable_category", "disable_operations"],
-    arguments: "input, inputEncoding, inputPath, and outputPath, plus one field for each CyberChef argument. The field name is the argument name. Argument definitions are in operations.json.",
+    arguments: "input, inputEncoding, inputPath, outputPath, and overwrite, plus one field for each CyberChef argument. The field name is the argument name. Argument definitions are in operations.json.",
   },
 });
 
-const hits = searchOperations();
-const operations = [];
-for (const hit of hits) {
-  const described = await describeOperation(hit.name);
-  operations.push({
-    name: described.name,
-    category: hit.category,
-    available: described.available,
-    ...(described.unavailableReason ? { unavailableReason: described.unavailableReason } : {}),
-    inputType: described.inputType,
-    outputType: described.outputType,
-    args: described.args,
-  });
-}
+const operations = loadCatalog().operations.map(({ name }) => describeOperation(name));
 
 writeJson("operations.json", {
-  source: "CyberChef 11.5.0 Categories.json and chef.help",
+  source: "CyberChef 11.5.0 Categories.json and OperationConfig.json",
   count: operations.length,
   operations,
 });

@@ -27,7 +27,7 @@ flowchart TD
 
 > [!Note]
 >
-> **Requirements:** [Node.js 24 or 25](https://nodejs.org/en/download)
+> **Requirements:** [Node.js 24, 25, or 26](https://nodejs.org/en/download)
 >
 > **Windows:** the official installer from [nodejs.org](https://nodejs.org/en/download) is the simplest route. If you manage Node with [nvm-windows](https://github.com/nvm-windows/nvm):
 >
@@ -60,7 +60,7 @@ codex mcp add cyberchef -- npx -y @zebbern/cyberchef
 }
 ```
 
-This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` keeps Networking operations listed and refuses to run them. The other values are the defaults.
+This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` refuses the two operations that use the network. The other values are the defaults.
 
 ```json
 "cyberchef": {
@@ -68,9 +68,11 @@ This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` 
   "args": ["-y", "@zebbern/cyberchef"],
   "env": {
     "CYBERCHEF_ALLOW_NETWORK": "false",
+    "CYBERCHEF_MAX_OUTPUT_CHARS": "20000",
     "CYBERCHEF_TIMEOUT_MS": "30000",
     "CYBERCHEF_MAGIC_TIMEOUT_MS": "60000",
     "CYBERCHEF_SPECIALIST_TIMEOUT_MS": "180000",
+    "CYBERCHEF_FOLDER_TIMEOUT_MS": "600000",
     "CYBERCHEF_RECIPE_PATH": "~/.cyberchef/recipes.json"
   }
 }
@@ -80,64 +82,63 @@ This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` 
 
 ## What it does
 
-Fifteen tools stay registered. Argument schemas are in [docs/tools.json](docs/tools.json). All 539 operations and their arguments are in [docs/operations.json](docs/operations.json).
+An agent gets exact encoding, decoding, encryption, hashing, compression, and parsing, without working the data out by hand. Fifteen tools stay registered. Their schemas are in [docs/tools.json](docs/tools.json). All 505 operations and their arguments are in [docs/operations.json](docs/operations.json).
 
+| Tool | Role |
+| --- | --- |
+| `magic` | Detects how data is encoded, and returns the decoded data with the recipe that worked. |
+| `specialist` | Decodes data that `magic` could not, including one-byte XOR and ROT13 with an unknown key. |
+| `search_operations` | Finds operations by what they do, such as `hex to text`. |
+| `describe_operation` | What an operation does, its arguments, and their accepted values. |
+| `run_operation` | One operation by name. |
+| `bake` | Several operations in order, or a saved recipe by name. |
+| `list_categories` | Category names and operation counts. |
+| `save_recipe` / `load_recipe` | Store a named recipe, or return its steps. |
+| `list_recipes` / `delete_recipe` | List saved names, or remove one. |
+| `enable_operations` / `disable_operations` | Add or remove named operations as `cc_` tools. |
+| `enable_category` / `disable_category` | The same for a whole category. |
 
-| Tool                                       | Role                                                             |
-| ------------------------------------------ | ---------------------------------------------------------------- |
-| `list_categories`                          | Category names and operation counts. Matching ignores case.      |
-| `search_operations`                        | Full catalog, including operations the Node API cannot run.      |
-| `describe_operation`                       | Description, input type, output type, and arguments.             |
-| `run_operation`                            | One operation by name.                                           |
-| `bake`                                     | A `{ op, args }` recipe, in order.                               |
-| `magic`                                    | Magic, with `depth`, `intensive`, `languageSupport`, and `crib`. |
-| `specialist`                               | Magic, then a short decoder ladder, with an optional prefix.     |
-| `save_recipe` / `load_recipe`              | Store a named recipe and return it later.                        |
-| `list_recipes` / `delete_recipe`           | List saved names, or remove one.                                 |
-| `enable_category` / `disable_category`     | Mount or unmount a category as `cc_` tools.                      |
-| `enable_operations` / `disable_operations` | Mount or unmount named operations.                               |
+Give `magic` something unknown:
 
+```json
+{ "input": "NjggNjUgNmMgNmMgNmYgMjAgNzcgNmYgNzIgNmMgNjQ=" }
+```
 
-`run_operation`, `bake`, `magic`, and `specialist` take `input` or `inputPath`, not both. `inputEncoding` is `utf8` (default), `base64`, or `hex`. `inputPath` is a file or a folder. A folder runs the same recipe on each file inside it, including nested files, up to 200 files. `outputPath` writes the raw bytes. For `specialist`, those bytes are the winning candidate.
-
-Encode `hello` through Base64, then Base62, then Base32:
+It returns the plaintext and a recipe that `bake` and `save_recipe` accept as it is:
 
 ```json
 {
-  "input": "hello",
+  "decoded": true,
   "recipe": [
-    { "op": "To Base64" },
-    { "op": "To Base62" },
-    { "op": "To Base32" }
+    { "op": "From Base64", "args": ["A-Za-z0-9+/=", true, false] },
+    { "op": "From Hex", "args": ["Space"] }
+  ],
+  "output": "hello world",
+  "encoding": "utf8",
+  "type": "byteArray",
+  "language": "en",
+  "candidates": [
+    {
+      "recipe": [{ "op": "From Base64", "args": ["A-Za-z0-9+/=", true, false] }],
+      "preview": "68 65 6c 6c 6f 20 77 6f 72 6c 64"
+    }
   ]
 }
 ```
 
-That bake returns `HBGG6TCUOE4XC22IOQ======`.
+Data comes in as `input` (text, Base64, or hex) or as `inputPath`, a file or a folder of up to 200 files. `outputPath` writes the raw bytes and returns only the path, the size, and a short preview, so large and binary data stay out of the conversation. Existing files are kept unless `overwrite` is `true`.
 
-Saved recipes go to `~/.cyberchef/recipes.json`. `load_recipe` returns the step list. Pass that list to a later `bake`. Behavior, file rules, and the operations the Node API will not run are in [docs/reference.md](docs/reference.md).
+A mistake in an operation, an argument, or a value returns an error that lists what is accepted. Details are in [docs/reference.md](docs/reference.md).
 
 ## Configuration
 
-Set these on the `env` object of the `cyberchef` entry. Unset means the default.
-
-
-| Variable                     | Default                     | Effect                                                                                          |
-| ---------------------------- | --------------------------- | ----------------------------------------------------------------------------------------------- |
-| `CYBERCHEF_ALLOW_NETWORK`    | allowed                     | `false` keeps Networking operations in search and makes `run_operation` and `bake` refuse them. |
-| `CYBERCHEF_TIMEOUT_MS`       | `30000`                     | Time limit for `bake` and `run_operation`. The worker is terminated when it elapses.            |
-| `CYBERCHEF_MAGIC_TIMEOUT_MS` | `60000`                     | Time limit for `magic`. The worker is terminated when it elapses.                               |
-| `CYBERCHEF_SPECIALIST_TIMEOUT_MS` | `180000`               | Time limit for one `specialist` ladder. Each Magic call uses the time that remains.             |
-| `CYBERCHEF_FOLDER_TIMEOUT_MS` | `600000`                | Whole-folder time limit for every tool with `inputPath`. Past it the result keeps what ran, with `truncated: true` and `remainingFiles`. |
-| `CYBERCHEF_RECIPE_PATH`      | `~/.cyberchef/recipes.json` | File used by the recipe tools.                                                                  |
-
-
-
+Time limits, the output limit, the network switch, and the recipe file are environment variables, listed in [docs/configuration.md](docs/configuration.md).
 
 ## Development
 
 ```bash
 npm install
+npm run typecheck
 npm test
 npm start
 ```
