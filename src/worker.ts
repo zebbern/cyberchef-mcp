@@ -8,6 +8,11 @@ if (!parentPort) {
 
 const port = parentPort;
 
+// stdout carries the MCP protocol, so anything CyberChef or a dependency prints
+// goes to stderr. The redirect is in here because reading worker.stdout from the
+// main thread keeps the server running after its client disconnects.
+process.stdout.write = process.stderr.write.bind(process.stderr);
+
 type Dish = {
   type: number;
   get: (type: string) => unknown;

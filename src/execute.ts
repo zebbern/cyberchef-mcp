@@ -1,5 +1,5 @@
 import { Worker } from "node:worker_threads";
-import { ChefInputError, ChefTimeoutError } from "./errors.ts";
+import { ChefInputError, ChefTimeoutError, ChefWorkerError, errorMessage } from "./errors.ts";
 import { assertRunnable } from "./catalog.ts";
 import {
   isInputEncoding,
@@ -17,6 +17,7 @@ type Pending = {
   id: number;
   timeoutMs: number;
   timer?: ReturnType<typeof setTimeout>;
+  timedOut: boolean;
   settled: boolean;
   resolve: (value: EncodedOutput) => void;
   reject: (error: Error) => void;
@@ -95,7 +96,7 @@ function onMessage(message: WorkerResponse | WorkerControl) {
     clearLoadTimer();
     if ("error" in message && message.error) {
       ready = false;
-      failQueued(new Error(message.error));
+      failQueued(new ChefWorkerError(`CyberChef did not load: ${message.error}`));
       worker?.terminate();
       return;
     }
@@ -123,7 +124,9 @@ function onExit(exited: Worker, threadId: number, code: number) {
   if (pending && !pending.settled) {
     const current = pending;
     pending = null;
-    settleReject(current, new ChefTimeoutError(current.timeoutMs));
+    settleReject(current, current.timedOut
+      ? new ChefTimeoutError(current.timeoutMs)
+      : new ChefWorkerError(`CyberChef worker exited with code ${code} before the operation finished.`));
   }
   kick();
 }
@@ -132,19 +135,21 @@ function spawn() {
   const workerFile = import.meta.url.endsWith(".js") ? "./worker.js" : "./worker.ts";
   const created = new Worker(new URL(workerFile, import.meta.url));
   const threadId = created.threadId;
-  created.unref();
   worker = created;
   ready = false;
   created.on("message", onMessage);
   created.on("error", (error) => {
-    failQueued(error instanceof Error ? error : new Error(String(error)));
+    failQueued(new ChefWorkerError(`CyberChef worker failed: ${errorMessage(error)}`, { cause: error }));
     ready = false;
     if (worker === created) worker = null;
     created.terminate();
   });
   created.on("exit", (code) => onExit(created, threadId, code));
+  // Adding a message listener refs the worker again, so unref comes last. Without
+  // it an idle worker keeps the server running after its client disconnects.
+  created.unref();
   loadTimer = setTimeout(() => {
-    failQueued(new Error("CyberChef worker did not finish loading."));
+    failQueued(new ChefWorkerError("CyberChef worker did not finish loading."));
     created.terminate();
   }, LOAD_TIMEOUT_MS);
 }
@@ -167,6 +172,7 @@ function kick() {
       return;
     }
     // Exit handler rejects the job after recording the terminated thread.
+    pending.timedOut = true;
     worker.terminate();
   }, job.timeoutMs);
   worker.postMessage(job.create(id));
@@ -177,7 +183,7 @@ function enqueue(timeoutMs: number, create: (id: number) => WorkerJob): Promise<
     queue.push({
       timeoutMs,
       create,
-      pending: { id: 0, timeoutMs, settled: false, resolve, reject },
+      pending: { id: 0, timeoutMs, timedOut: false, settled: false, resolve, reject },
     });
     kick();
   });
@@ -263,7 +269,7 @@ export async function shutdownWorkers(): Promise<void> {
   if (pending) {
     const job = pending;
     pending = null;
-    settleReject(job, new Error("CyberChef worker was shut down."));
+    settleReject(job, new ChefWorkerError("CyberChef worker was shut down."));
   }
   if (current) await current.terminate();
 }
