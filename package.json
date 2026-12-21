@@ -47,6 +47,7 @@
     "postinstall": "node scripts/install-cyberchef.mjs && node scripts/repair-cyberchef.mjs",
     "setup": "npm install --no-fund --no-audit",
     "repair-cyberchef": "node scripts/repair-cyberchef.mjs",
+    "update-cyberchef": "node scripts/update-cyberchef.mjs",
     "start": "node scripts/repair-cyberchef.mjs && node src/index.ts",
     "test": "node scripts/repair-cyberchef.mjs && node --test --test-concurrency=1 \"test/*.test.ts\""
   },

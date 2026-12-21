@@ -2,7 +2,7 @@
 
 Argument schemas for the 15 always-on tools are in [tools.json](tools.json). Every CyberChef operation, with its argument names, types, defaults, and accepted values, is in [operations.json](operations.json).
 
-CyberChef 11.5.0, stdio. These tools stay registered for the whole session.
+CyberChef 11.7.0, stdio. These tools stay registered for the whole session.
 
 | Tool | Role |
 | --- | --- |

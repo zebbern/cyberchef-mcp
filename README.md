@@ -1,6 +1,6 @@
 # <h1 align="center">CyberChef</h1>
 
-> Local [stdio](https://modelcontextprotocol.io) MCP server for [CyberChef](https://gchq.github.io/CyberChef) 11.5.0. The client keeps a small tool list. Every operation stays callable through `run_operation` and `bake`. A category, or a named list of operations, can be mounted as `cc_` tools for the rest of the session.
+> Local [stdio](https://modelcontextprotocol.io) MCP server for [CyberChef](https://gchq.github.io/CyberChef) 11.7.0. The client keeps a small tool list. Every operation stays callable through `run_operation` and `bake`. A category, or a named list of operations, can be mounted as `cc_` tools for the rest of the session.
 
 ```mermaid
 flowchart TD
@@ -9,7 +9,7 @@ flowchart TD
   run[run_operation bake and magic]
   mount[enable_category and enable_operations]
   mounted[cc_ tools]
-  chef[CyberChef 11.5.0]
+  chef[CyberChef 11.7.0]
   files[inputPath and outputPath]
   recipes[saved recipes]
   client --> search
@@ -143,7 +143,7 @@ npm test
 npm start
 ```
 
-`npm install` downloads CyberChef 11.5.0 without running its Grunt postinstall, then applies the Node API patches. Do not install this package with `--ignore-scripts`.
+`npm install` downloads CyberChef without running its Grunt postinstall, then applies the Node API patches. Do not install this package with `--ignore-scripts`.
 
 To point a client at this folder before publish, use `node` as the command and `src/index.ts` in this folder as the argument. More detail is in [docs/development.md](docs/development.md).
 

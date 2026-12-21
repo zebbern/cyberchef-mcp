@@ -1,0 +1,73 @@
+name: CyberChef update
+
+# Looks for a new CyberChef release every Monday. If there is one, it tests this package
+# with it, pushes the change to a branch, and opens an issue with a link for the pull request.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  # Runs the new release's code, so it can only read this repository.
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.update.outputs.version }}
+      tests: ${{ steps.test.outcome }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --no-fund --no-audit
+      - id: update
+        run: |
+          mkdir update
+          node scripts/update-cyberchef.mjs > update/summary.md
+          cat update/summary.md
+          git diff -- scripts/cyberchef.json README.md docs > update/changes.patch
+          if [ -s update/changes.patch ]; then
+            echo "version=$(node -p 'require("./scripts/cyberchef.json").version')" >> "$GITHUB_OUTPUT"
+          fi
+      - id: test
+        if: steps.update.outputs.version
+        continue-on-error: true
+        run: npm run typecheck && npm run build && npm test
+      - if: steps.update.outputs.version
+        uses: actions/upload-artifact@v7
+        with:
+          name: update
+          path: update
+
+  # Can write to this repository, so it only applies the patch and runs nothing from it.
+  propose:
+    needs: try
+    if: needs.try.outputs.version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.try.outputs.version }}
+      TESTS: ${{ needs.try.outputs.tests }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+      BASE: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: update
+          path: ${{ runner.temp }}/update
+      - env:
+          UPDATE: ${{ runner.temp }}/update
+        run: bash .github/scripts/propose-update.sh

@@ -23,6 +23,7 @@ This release changes what the tools return, to suit the agents that read them.
 
 ### Added
 
+- CyberChef 11.7.0, up from 11.5.0. It adds Parse X.509 certificate bundles.
 - `bake` takes the name of a saved recipe, steps given as names only, and recipes from the web app with disabled steps.
 - `save_recipe` checks operation names and arguments.
 - Cancelling a call stops the running operation. Folder runs and `specialist` report progress.
@@ -36,6 +37,7 @@ This release changes what the tools return, to suit the agents that read them.
 
 ### Fixed
 
+- The install script did not find npm on Linux and macOS unless npm itself ran it. If it did not run at all, the server now says how to run it.
 - Accented text such as `café` came back as Base64 from many operations.
 - Operations whose defaults differed from the web app, such as Split, To Table, CSS Beautify, and JSON to CSV, now match it.
 - Mounted `cc_` tools passed option labels in place of option values.

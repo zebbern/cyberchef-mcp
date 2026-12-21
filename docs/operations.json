@@ -1,6 +1,6 @@
 {
-  "source": "CyberChef 11.5.0 Categories.json and OperationConfig.json",
-  "count": 505,
+  "source": "CyberChef 11.7.0 Categories.json and OperationConfig.json",
+  "count": 506,
   "operations": [
     {
       "name": "To Hexdump",
@@ -8835,6 +8835,14 @@
           ]
         }
       ]
+    },
+    {
+      "name": "Parse X.509 certificate bundles",
+      "category": "Public Key",
+      "description": "Parses a PEM file containing one or more X.509 certificates and displays the validity, issuer, subject, extensions and other details of each certificate in order.",
+      "inputType": "string",
+      "outputType": "string",
+      "args": []
     },
     {
       "name": "Parse X.509 CRL",
