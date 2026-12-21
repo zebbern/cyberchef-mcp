@@ -18980,7 +18980,9 @@
           "default": "",
           "type": "string"
         }
-      ]
+      ],
+      "available": false,
+      "unavailableReason": "Use the magic tool. It returns the decoded data and the recipe."
     },
     {
       "name": "Fork",
@@ -19035,7 +19037,9 @@
           "default": false,
           "type": "boolean"
         }
-      ]
+      ],
+      "available": false,
+      "unavailableReason": "It controls the web app's recipe, and here each step runs on its own. Extract the part first, for example with Regular expression, and run the rest on that."
     },
     {
       "name": "Merge",
@@ -19080,7 +19084,9 @@
           "default": false,
           "type": "boolean"
         }
-      ]
+      ],
+      "available": false,
+      "unavailableReason": "It controls the web app's recipe, and here each step runs on its own. Put the value into the later step's arguments yourself."
     },
     {
       "name": "Label",
@@ -19156,7 +19162,9 @@
       "description": "End execution of operations at this point in the recipe.",
       "inputType": "string",
       "outputType": "string",
-      "args": []
+      "args": [],
+      "available": false,
+      "unavailableReason": "It controls the web app's recipe, and here each step runs on its own. Leave out the steps after it."
     },
     {
       "name": "Comment",

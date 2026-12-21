@@ -40,3 +40,21 @@ This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` 
   }
 }
 ```
+
+## Plugin
+
+As a plugin, the same server installs from this repository.
+
+**Claude Code plugin:**
+
+```bash
+claude plugin marketplace add zebbern/cyberchef-mcp
+claude plugin install cyberchef@cyberchef-mcp
+```
+
+**Codex plugin:**
+
+```bash
+codex plugin marketplace add zebbern/cyberchef-mcp
+codex plugin add cyberchef@cyberchef-mcp
+```

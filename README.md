@@ -78,7 +78,7 @@ This entry sets every server variable. `CYBERCHEF_ALLOW_NETWORK` set to `false` 
 }
 ```
 
-
+To install it as a Claude Code or Codex plugin, see [docs/install.md](docs/install.md).
 
 ## What it does
 

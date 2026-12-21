@@ -18,6 +18,8 @@ This release changes what the tools return, to suit the agents that read them.
 - A key that does not fit its encoding, such as `my secret` as `Hex`, is an error. It used to give a wrong result.
 - `CYBERCHEF_ALLOW_NETWORK` refuses only `HTTP request` and `DNS over HTTPS`, the two operations that use the network. `0`, `no`, and `off` work like `false`.
 - A folder result lists `files` by relative name.
+- Ciphers read their input as exact bytes. Text such as `é` or `€` is encrypted as UTF-8, as OpenSSL does it, where the web app uses other bytes for some characters. Binary input, such as the result of From Base64, no longer needs `Input` set to `Raw`.
+- Regular expression, Diff, and tables keep in text what the web app shows with colour and layout: `[[match]]`, `[-removed-]`, `{+added+}`, and tabs between cells.
 
 ### Added
 
@@ -25,15 +27,26 @@ This release changes what the tools return, to suit the agents that read them.
 - `save_recipe` checks operation names and arguments.
 - Cancelling a call stops the running operation. Folder runs and `specialist` report progress.
 - `specialist` finds one-byte XOR and ROT13 keys without a crib, for English text, and decodes raw deflate inside Base64.
+- `magic` and `specialist` go on to the innermost data, such as the JSON in a gzip file in Base64, and decode UTF-16, which PowerShell's `-EncodedCommand` uses.
+- `specialist` looks for XOR and ROT13 keys under hex and Base64 too, and finds a crib that comes late in the data.
+- Unzip, Untar, Extract Files, and Split Colour Channels return their files, and `outputPath` saves them to a folder. They used to return one NUL byte.
 - An error in a recipe names the step that failed and what it was given.
 - Paths, including `CYBERCHEF_RECIPE_PATH`, may start with `~`.
+- The repository can be added to Claude Code and Codex as a plugin marketplace.
 
 ### Fixed
 
 - Accented text such as `café` came back as Base64 from many operations.
 - Operations whose defaults differed from the web app, such as Split, To Table, CSS Beautify, and JSON to CSV, now match it.
 - Mounted `cc_` tools passed option labels in place of option values.
-- Argon2 and Argon2 compare failed to load.
+- Bytes from ciphers and stream ciphers could be damaged between steps, or shown as the wrong text.
+- Raw Inflate, and `magic` on compressed or encrypted data, could hang until the timeout.
+- PEM to JWK ran the opposite operation. JWK to PEM, Public Key from Private Key, Public Key from Certificate, Text-Integer Conversion, Pseudo-Random Prime Generator, and XPRESS LZ77+Huffman Decompress could not be found.
+- Argon2, Argon2 compare, LM Hash, Generate all hashes, and Fuzzy Match failed to run.
+- Magic, Register, Subsection, and Return were listed as available, but cannot run here.
+- A key with a misspelt field ran with an empty key.
+- A folder result could be several times over the output limit.
+- On Windows, an output folder inside the input folder was read as input when its letter case differed.
 - One failing file stopped a whole folder.
 - A byte order mark was lost when a result was saved.
 - Output from a CyberChef dependency could break the protocol stream.

@@ -80,7 +80,7 @@ export function createChefServer(): McpServer {
     "run_operation",
     {
       title: "Run operation",
-      description: "Run one CyberChef operation. Returns { output, encoding, type }; encoding is base64 when the result is binary.",
+      description: "Run one CyberChef operation. Returns { output, encoding, type }; encoding is base64 when the result is binary. An archive with several files gives files instead of output.",
       inputSchema: z.object({
         name: z.string().describe("Operation name, such as From Base64."),
         args: operationArgs,
@@ -134,7 +134,7 @@ export function createChefServer(): McpServer {
     "specialist",
     {
       title: "Specialist",
-      description: "Decode data that magic could not. Runs Magic, then forces each common decoder followed by Magic, then tries every one-byte XOR key and every ROT13 amount. Returns the same fields as magic, plus failures. Slower than magic, and much more reliable with a crib.",
+      description: "Decode data that magic could not. Runs Magic, then forces each common decoder followed by Magic, then tries every one-byte XOR key and every ROT13 amount, also under hex and Base64. Returns the same fields as magic, plus failures. Slower than magic, and much more reliable with a crib.",
       inputSchema: z.object({
         ...inputFields,
         prefix: recipeSteps.optional().describe("Steps you already know come first. They run before every attempt."),

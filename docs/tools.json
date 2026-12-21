@@ -68,7 +68,7 @@
     {
       "name": "run_operation",
       "title": "Run operation",
-      "description": "Run one CyberChef operation. Returns { output, encoding, type }; encoding is base64 when the result is binary.",
+      "description": "Run one CyberChef operation. Returns { output, encoding, type }; encoding is base64 when the result is binary. An archive with several files gives files instead of output.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -109,7 +109,7 @@
           },
           "outputPath": {
             "type": "string",
-            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
           },
           "overwrite": {
             "type": "boolean",
@@ -196,7 +196,7 @@
           },
           "outputPath": {
             "type": "string",
-            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
           },
           "overwrite": {
             "type": "boolean",
@@ -247,7 +247,7 @@
           },
           "outputPath": {
             "type": "string",
-            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
           },
           "overwrite": {
             "type": "boolean",
@@ -292,7 +292,7 @@
     {
       "name": "specialist",
       "title": "Specialist",
-      "description": "Decode data that magic could not. Runs Magic, then forces each common decoder followed by Magic, then tries every one-byte XOR key and every ROT13 amount. Returns the same fields as magic, plus failures. Slower than magic, and much more reliable with a crib.",
+      "description": "Decode data that magic could not. Runs Magic, then forces each common decoder followed by Magic, then tries every one-byte XOR key and every ROT13 amount, also under hex and Base64. Returns the same fields as magic, plus failures. Slower than magic, and much more reliable with a crib.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -316,7 +316,7 @@
           },
           "outputPath": {
             "type": "string",
-            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
           },
           "overwrite": {
             "type": "boolean",
