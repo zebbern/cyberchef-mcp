@@ -1,7 +1,7 @@
 {
   "name": "cyberchef",
-  "version": "1.0.0",
-  "description": "MCP server for CyberChef. Search, bake, and Magic over stdio.",
+  "version": "1.1.0",
+  "description": "MCP server for CyberChef. Decode, encode, encrypt, hash, and parse data over stdio.",
   "author": {
     "name": "zebbern"
   },
@@ -15,5 +15,5 @@
     "decoding",
     "recipes"
   ],
-  "skills": "./skills/"
+  "mcpServers": "./.mcp.json"
 }
