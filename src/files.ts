@@ -1,55 +1,91 @@
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { ChefInputError, errorMessage } from "./errors.ts";
-import { normaliseEncoding } from "./execute.ts";
+import { ChefCancelledError, ChefInputError, errorMessage } from "./errors.ts";
 import type { EncodedOutput, InputEncoding } from "./protocol.ts";
+import { maxOutputChars, positiveEnv, resolvePath } from "./settings.ts";
+import { clip } from "./text.ts";
 
 const MAX_FOLDER_FILES = 200;
+const MAX_LISTED_FAILURES = 20;
+const PREVIEW_CHARS = 200;
 
-export type SavedOutput = EncodedOutput & {
+/** output is missing when a decoder found nothing to return. */
+export type RunResult = Partial<EncodedOutput>;
+
+export type Progress = (done: number, total: number, message: string) => void;
+
+export type InputSpec = {
+  input?: string;
+  inputEncoding?: InputEncoding;
   inputPath?: string;
   outputPath?: string;
-  byteLength?: number;
+  overwrite?: boolean;
+  signal?: AbortSignal;
+  onProgress?: Progress;
 };
 
-export type FileFailure = {
-  inputPath: string;
-  error: string;
-};
+type Entry = Record<string, unknown>;
 
 export type FolderOutput = {
   inputPath: string;
   outputPath?: string;
-  files: SavedOutput[];
-  failures?: FileFailure[];
-  truncated?: boolean;
+  files: Entry[];
+  failures?: { file: string; error: string }[];
+  moreFailures?: number;
+  truncated?: true;
   remainingFiles?: number;
 };
 
-function positiveEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-export function folderBudgetMs(): number {
+function folderBudgetMs(): number {
   return positiveEnv("CYBERCHEF_FOLDER_TIMEOUT_MS", 600_000);
 }
 
-function rawBytes(result: EncodedOutput): Buffer {
-  if (result.encoding === "base64") return Buffer.from(result.output, "base64");
-  return Buffer.from(result.output, "utf8");
+function cut(text: string, encoding: EncodedOutput["encoding"], maxChars: number): string {
+  let end = Math.min(text.length, maxChars);
+  // A control character takes six characters in the JSON the client receives.
+  while (end > 0 && JSON.stringify(text.slice(0, end)).length > maxChars * 2) end = Math.floor(end / 2);
+  if (end === text.length) return text;
+  if (encoding === "base64") return text.slice(0, end - (end % 4));
+  const splitsPair = /[\uD800-\uDBFF]/.test(text[end - 1] ?? "");
+  return text.slice(0, splitsPair ? end - 1 : end);
 }
 
-async function writeRaw(result: EncodedOutput, destination: string): Promise<number> {
-  const bytes = rawBytes(result);
+function shownInline(result: RunResult, maxChars: number): Entry {
+  if (result.output === undefined) return result;
+  const full = result.output;
+  const output = cut(full, result.encoding ?? "utf8", maxChars);
+  if (output.length === full.length) return result;
+  return {
+    ...result,
+    output,
+    truncated: true,
+    note: `output is the first ${output.length} of ${full.length} characters. Set outputPath to save all of it.`,
+  };
+}
+
+function shownSaved(result: RunResult, outputPath: string, bytes: Buffer, maxChars: number): Entry {
+  const { output = "", encoding, ...rest } = result;
+  const preview = encoding === "base64"
+    ? { previewHex: bytes.subarray(0, Math.floor(maxChars / 4)).toString("hex") }
+    : { preview: cut(output, "utf8", maxChars) };
+  return { ...rest, outputPath, byteLength: bytes.length, ...preview };
+}
+
+function rawBytes(result: RunResult): Buffer {
+  return Buffer.from(result.output ?? "", result.encoding === "base64" ? "base64" : "utf8");
+}
+
+async function write(destination: string, bytes: Buffer, overwrite: boolean): Promise<void> {
   await mkdir(path.dirname(destination), { recursive: true });
-  await writeFile(destination, bytes);
-  return bytes.length;
+  // wx fails if the file appeared since the check, so nothing is lost to a race.
+  await writeFile(destination, bytes, { flag: overwrite ? "w" : "wx" });
 }
 
-async function filesIn(root: string): Promise<{ absolute: string; relative: string }[]> {
+async function exists(file: string): Promise<boolean> {
+  return Boolean(await stat(file).catch(() => undefined));
+}
+
+async function filesIn(root: string, outputRoot: string | undefined): Promise<{ absolute: string; relative: string }[]> {
   const entries = await readdir(root, { recursive: true, withFileTypes: true });
   const files: { absolute: string; relative: string }[] = [];
   for (const entry of entries) {
@@ -57,6 +93,8 @@ async function filesIn(root: string): Promise<{ absolute: string; relative: stri
     const absolute = path.join(entry.parentPath, entry.name);
     const relative = path.relative(root, absolute);
     if (relative.startsWith("..") || path.isAbsolute(relative)) continue;
+    // An output folder inside the input folder holds earlier results, not input.
+    if (outputRoot && outputRoot !== root && absolute.startsWith(outputRoot + path.sep)) continue;
     files.push({ absolute, relative });
   }
   files.sort((left, right) => left.relative.localeCompare(right.relative));
@@ -67,91 +105,94 @@ async function filesIn(root: string): Promise<{ absolute: string; relative: stri
   return files;
 }
 
-async function runBytes(
-  bytes: Buffer,
-  run: (input: string, encoding: InputEncoding) => Promise<EncodedOutput>,
-): Promise<EncodedOutput> {
-  return run(bytes.toString("base64"), "base64");
+async function refuseOverwrite(destinations: string[]): Promise<void> {
+  const taken: string[] = [];
+  for (const destination of destinations) if (await exists(destination)) taken.push(destination);
+  if (taken.length === 0) return;
+  const what = taken.length === 1 ? taken[0] : `${taken.length} files, including ${taken[0]}`;
+  throw new ChefInputError(`outputPath already exists: ${what}. Pick another path, or set overwrite to true to replace it.`);
 }
 
-export async function runAcrossInput(spec: {
-  input?: string;
-  inputEncoding?: unknown;
-  inputPath?: string;
-  outputPath?: string;
-  run: (input: string, encoding: InputEncoding) => Promise<EncodedOutput>;
-}): Promise<SavedOutput | FolderOutput> {
-  const inputPath = spec.inputPath?.trim() ? path.resolve(spec.inputPath.trim()) : undefined;
-  const outputPath = spec.outputPath?.trim() ? path.resolve(spec.outputPath.trim()) : undefined;
-  const hasInput = spec.input !== undefined;
-  if (hasInput === Boolean(inputPath)) {
-    throw new ChefInputError("Provide input or inputPath, not both.");
+type Run = (input: string, encoding: InputEncoding, onProgress?: Progress) => Promise<RunResult>;
+
+async function runFolder(root: string, outputRoot: string | undefined, spec: InputSpec, run: Run): Promise<FolderOutput> {
+  if (outputRoot && (await stat(outputRoot).catch(() => undefined))?.isFile()) {
+    throw new ChefInputError("outputPath is a file. Pass a folder when the input is a folder.");
+  }
+  const all = await filesIn(root, outputRoot);
+  const destinationFor = (relative: string) => (outputRoot ? path.join(outputRoot, relative) : undefined);
+  if (outputRoot && !spec.overwrite) await refuseOverwrite(all.map((file) => destinationFor(file.relative)!));
+
+  const share = Math.max(40, Math.floor(maxOutputChars() / all.length));
+  const deadline = Date.now() + folderBudgetMs();
+  const files: Entry[] = [];
+  const failures: { file: string; error: string }[] = [];
+  let processed = 0;
+  while (processed < all.length && Date.now() < deadline) {
+    if (spec.signal?.aborted) throw new ChefCancelledError();
+    const { absolute, relative } = all[processed]!;
+    spec.onProgress?.(processed, all.length, relative);
+    try {
+      const result = await run((await readFile(absolute)).toString("base64"), "base64");
+      const destination = destinationFor(relative);
+      if (destination && result.output !== undefined) {
+        const bytes = rawBytes(result);
+        await write(destination, bytes, spec.overwrite ?? false);
+        const { outputPath: _, ...entry } = shownSaved(result, destination, bytes, Math.min(80, Math.floor(share / 2)));
+        files.push({ file: relative, ...entry });
+      } else {
+        files.push({ file: relative, ...shownInline(result, share) });
+      }
+    } catch (error) {
+      // A bad request, such as an unknown operation, would fail on every file.
+      if (error instanceof ChefInputError || error instanceof ChefCancelledError) throw error;
+      failures.push({ file: relative, error: clip(errorMessage(error), 200) });
+    }
+    processed += 1;
+  }
+  const remainingFiles = all.length - processed;
+  const moreFailures = failures.length - MAX_LISTED_FAILURES;
+  return {
+    inputPath: root,
+    ...(outputRoot ? { outputPath: outputRoot } : {}),
+    files,
+    ...(failures.length > 0 ? { failures: failures.slice(0, MAX_LISTED_FAILURES) } : {}),
+    ...(moreFailures > 0 ? { moreFailures } : {}),
+    ...(remainingFiles > 0 ? { truncated: true, remainingFiles } : {}),
+  };
+}
+
+/** Run something on text, a file, or each file of a folder, and return a result sized for a model to read. */
+export async function runAcrossInput(spec: InputSpec, run: Run): Promise<Entry | FolderOutput> {
+  const inputPath = spec.inputPath?.trim() ? resolvePath(spec.inputPath) : undefined;
+  const outputPath = spec.outputPath?.trim() ? resolvePath(spec.outputPath) : undefined;
+  if ((spec.input !== undefined) === Boolean(inputPath)) {
+    throw new ChefInputError(inputPath ? "Provide input or inputPath, not both." : "Provide input or inputPath.");
   }
 
-  if (!inputPath) {
-    const result = await spec.run(spec.input ?? "", normaliseEncoding(spec.inputEncoding));
-    if (!outputPath) return result;
-    const outputInfo = await stat(outputPath).catch(() => undefined);
-    if (outputInfo?.isDirectory()) {
+  let input = spec.input ?? "";
+  let encoding = spec.inputEncoding ?? "utf8";
+  if (inputPath) {
+    const info = await stat(inputPath).catch(() => {
+      throw new ChefInputError(`Cannot open input path: ${inputPath}`);
+    });
+    if (info.isDirectory()) return runFolder(inputPath, outputPath, spec, run);
+    if (!info.isFile()) throw new ChefInputError(`Input path is not a file or folder: ${inputPath}`);
+  }
+  if (outputPath) {
+    if ((await stat(outputPath).catch(() => undefined))?.isDirectory()) {
       throw new ChefInputError("outputPath is a folder. Pass a file path when the input is not a folder.");
     }
-    const byteLength = await writeRaw(result, outputPath);
-    return { ...result, outputPath, byteLength };
+    if (!spec.overwrite) await refuseOverwrite([outputPath]);
+  }
+  if (inputPath) {
+    input = (await readFile(inputPath)).toString("base64");
+    encoding = "base64";
   }
 
-  const info = await stat(inputPath).catch(() => {
-    throw new ChefInputError(`Cannot open input path: ${inputPath}`);
-  });
-
-  if (info.isDirectory()) {
-    if (outputPath) {
-      const outputInfo = await stat(outputPath).catch(() => undefined);
-      if (outputInfo?.isFile()) {
-        throw new ChefInputError("outputPath is a file. Pass a folder when the input is a folder.");
-      }
-      await mkdir(outputPath, { recursive: true });
-    }
-    const allFiles = await filesIn(inputPath);
-    const deadline = Date.now() + folderBudgetMs();
-    const files: SavedOutput[] = [];
-    const failures: FileFailure[] = [];
-    let processed = 0;
-    while (processed < allFiles.length && Date.now() < deadline) {
-      const file = allFiles[processed];
-      try {
-        const result = await runBytes(await readFile(file.absolute), spec.run);
-        const destination = outputPath ? path.join(outputPath, file.relative) : undefined;
-        const byteLength = destination ? await writeRaw(result, destination) : undefined;
-        files.push({
-          ...result,
-          inputPath: file.absolute,
-          outputPath: destination,
-          byteLength,
-        });
-      } catch (error) {
-        // A bad request, such as an unknown operation, would fail on every file.
-        if (error instanceof ChefInputError) throw error;
-        failures.push({ inputPath: file.absolute, error: errorMessage(error) });
-      }
-      processed += 1;
-    }
-    const remainingFiles = allFiles.length - processed;
-    return {
-      inputPath,
-      outputPath,
-      files,
-      ...(failures.length > 0 ? { failures } : {}),
-      ...(remainingFiles > 0 ? { truncated: true, remainingFiles } : {}),
-    };
-  }
-
-  if (!info.isFile()) throw new ChefInputError(`Input path is not a file or folder: ${inputPath}`);
-  const result = await runBytes(await readFile(inputPath), spec.run);
-  if (!outputPath) return { ...result, inputPath };
-  const outputInfo = await stat(outputPath).catch(() => undefined);
-  if (outputInfo?.isDirectory()) {
-    throw new ChefInputError("outputPath is a folder. Pass a file path when the input is a file.");
-  }
-  const byteLength = await writeRaw(result, outputPath);
-  return { ...result, inputPath, outputPath, byteLength };
+  const result = await run(input, encoding, spec.onProgress);
+  if (!outputPath || result.output === undefined) return shownInline(result, maxOutputChars());
+  const bytes = rawBytes(result);
+  await write(outputPath, bytes, spec.overwrite ?? false);
+  return shownSaved(result, outputPath, bytes, PREVIEW_CHARS);
 }

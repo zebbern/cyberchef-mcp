@@ -3,13 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, describe, test } from "node:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ChefInputError } from "../src/errors.ts";
 import { shutdownWorkers } from "../src/execute.ts";
 import { deleteRecipe, listRecipes, loadRecipe, saveRecipe } from "../src/recipes.ts";
-import { ALWAYS_ON_TOOLS } from "../src/registry.ts";
-import { createChefServer } from "../src/server.ts";
+import { withSession } from "./session.ts";
 
 const recipe = [
   { op: "From Hex", args: ["Auto"] },
@@ -25,9 +22,7 @@ beforeEach(() => {
   rmSync(process.env.CYBERCHEF_RECIPE_PATH ?? "", { force: true });
 });
 
-after(async () => {
-  await shutdownWorkers();
-});
+after(shutdownWorkers);
 
 describe("recipe store", { concurrency: 1 }, () => {
   test("save then load returns the same steps", () => {
@@ -60,44 +55,20 @@ describe("recipe store", { concurrency: 1 }, () => {
 });
 
 describe("recipe tools", { concurrency: 1 }, () => {
-  test("save_recipe then load_recipe bakes the stored steps", { timeout: 180_000 }, async () => {
-    const server = createChefServer();
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "cyberchef-mcp-test", version: "1.0.0" });
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-    try {
-      const listed = await client.listTools();
-      for (const name of ["save_recipe", "load_recipe", "list_recipes", "delete_recipe"]) {
-        assert.ok(listed.tools.some((tool) => tool.name === name), name);
-      }
-      for (const name of ALWAYS_ON_TOOLS) {
-        assert.ok(listed.tools.some((tool) => tool.name === name), name);
-      }
+  test("a saved recipe loads, and bakes by name", { timeout: 180_000 }, async () => {
+    await withSession(async ({ call, callError }) => {
+      assert.equal((await call("save_recipe", { name: "sample", recipe })).name, "sample");
+      assert.deepEqual((await call("load_recipe", { name: "Sample" })).recipe, recipe);
+      assert.equal((await call("bake", { input: "64 47 56 7a 64 41 3d 3d", recipe: "sample" })).output, "test");
+      assert.match(await callError("load_recipe", { name: "other" }), /Saved recipes: sample/);
+    });
+  });
 
-      const saved = await callJson(client, "save_recipe", { name: "sample", recipe });
-      assert.equal(saved.name, "sample");
-      const loaded = await callJson(client, "load_recipe", { name: "sample" });
-      assert.deepEqual(loaded.recipe, recipe);
-      const baked = await callJson(client, "bake", {
-        input: "64 47 56 7a 64 41 3d 3d",
-        recipe: loaded.recipe,
-      });
-      assert.equal(baked.output, "test");
-    } finally {
-      await client.close();
-      await server.close();
-    }
+  test("a recipe with a mistake is refused when it is saved", async () => {
+    await withSession(async ({ call, callError }) => {
+      assert.match(await callError("save_recipe", { name: "x", recipe: [{ op: "Frm Base64" }] }), /Unknown operation/);
+      assert.match(await callError("save_recipe", { name: "x", recipe: [{ op: "To Base64", args: { Alphabt: "x" } }] }), /no argument "Alphabt"/);
+      assert.deepEqual((await call("list_recipes")).recipes, []);
+    });
   });
 });
-
-async function callJson(client: Client, name: string, args: Record<string, unknown>): Promise<{
-  name?: string;
-  recipe?: unknown;
-  output?: string;
-}> {
-  const result = await client.callTool({ name, arguments: args });
-  const text = (result.content as { text?: string }[])[0]?.text ?? "";
-  assert.notEqual(result.isError, true, text);
-  return JSON.parse(text) as { name?: string; recipe?: unknown; output?: string };
-}

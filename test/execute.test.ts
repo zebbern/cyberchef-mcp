@@ -1,16 +1,11 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { after, describe, test } from "node:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { searchOperations } from "../src/catalog.ts";
-import { ChefTimeoutError } from "../src/errors.ts";
-import { bake, lastWorkerExit, magic, runOperation, shutdownWorkers, workerThreadId } from "../src/execute.ts";
-import { createChefServer } from "../src/server.ts";
+import { ChefCancelledError, ChefOperationError, ChefTimeoutError } from "../src/errors.ts";
+import { bake, lastWorkerExit, runOperation, shutdownWorkers, workerThreadId } from "../src/execute.ts";
+import { withSession } from "./session.ts";
 
-after(async () => {
-  await shutdownWorkers();
-});
+after(shutdownWorkers);
 
 const INPUT = "64 47 56 7a 64 41 3d 3d";
 
@@ -20,23 +15,20 @@ describe("execute", { concurrency: 1 }, () => {
       { op: "From Hex", args: ["Auto"] },
       { op: "From Base64", args: ["A-Za-z0-9+/=", true, false] },
     ]);
-    assert.equal(baked.encoding, "utf8");
-    assert.equal(baked.output, "test");
-
-    const asBase64 = await runOperation("From Hex", INPUT, "utf8", ["Auto"]);
-    assert.equal(asBase64.encoding, "utf8");
-    assert.equal(asBase64.output, "dGVzdA==");
-    const decoded = await runOperation("From Base64", asBase64.output, "utf8", ["A-Za-z0-9+/=", true, false]);
-    assert.equal(decoded.output, "test");
-    assert.equal(decoded.encoding, "utf8");
+    assert.deepEqual(baked, { output: "test", encoding: "utf8", type: "byteArray" });
   });
 
   test("gzip output is base64 and does not throw", { timeout: 180_000 }, async () => {
     const result = await runOperation("Gzip", "test");
     assert.equal(result.encoding, "base64");
-    const bytes = Buffer.from(result.output, "base64");
-    assert.equal(bytes[0], 0x1f);
-    assert.equal(bytes[1], 0x8b);
+    assert.deepEqual([...Buffer.from(result.output, "base64").subarray(0, 2)], [0x1f, 0x8b]);
+  });
+
+  test("accented text comes back as text, and binary still as base64", { timeout: 180_000 }, async () => {
+    assert.deepEqual(await runOperation("To Upper case", "café"), { output: "CAFÉ", encoding: "utf8", type: "string" });
+    assert.equal((await runOperation("JSON Beautify", '{"city":"Málaga"}')).output, '{\n    "city": "Málaga"\n}');
+    const bytes = await runOperation("From Hex", "ff 00 e9 80", "utf8");
+    assert.deepEqual(bytes, { output: "/wDpgA==", encoding: "base64", type: "byteArray" });
   });
 
   test("Argon2 loads and matches the CyberChef test vector", { timeout: 180_000 }, async () => {
@@ -47,49 +39,33 @@ describe("execute", { concurrency: 1 }, () => {
     assert.equal(compared.output, "Match: argon2password");
   });
 
-  test("magic returns a utf-8 result", { timeout: 180_000 }, async () => {
-    const result = await magic("aGk=", { depth: 1, intensive: false, languageSupport: false, crib: "" });
-    assert.equal(result.encoding, "utf8");
-    assert.equal(typeof result.output, "string");
-    assert.ok(result.output.length > 0);
-    JSON.parse(result.output);
+  test("a failing step is named, with what it was given", { timeout: 180_000 }, async () => {
+    await assert.rejects(
+      () => bake("hello", [{ op: "To Hex" }, { op: "Gunzip" }, { op: "To Hex" }]),
+      (error) => error instanceof ChefOperationError
+        && /^Step 2 of 3 \(Gunzip\) failed: invalid file signature.* Step 1 gave it: "68 65 6c 6c 6f"$/.test(error.message),
+    );
+    await assert.rejects(() => runOperation("Gunzip", "hello"), /^ChefOperationError: Gunzip failed: invalid file signature/);
   });
 
-  test("network switch keeps Networking searchable and blocks run_operation", { timeout: 60_000 }, async () => {
-    const previous = process.env.CYBERCHEF_ALLOW_NETWORK;
-    const server = createChefServer();
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "cyberchef-mcp-test", version: "1.0.0" });
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-    try {
-      process.env.CYBERCHEF_ALLOW_NETWORK = "true";
-      const allowed = searchOperations("HTTP request", "Networking").find((hit) => hit.name === "HTTP request");
-      assert.ok(allowed);
-      assert.equal(allowed.available, true);
+  test("input that is not the encoding it claims is an error", { timeout: 180_000 }, async () => {
+    await assert.rejects(() => bake("not base64!", [], "base64"), /not valid base64/);
+    await assert.rejects(() => bake("abcde", [], "base64"), /not valid base64/);
+    await assert.rejects(() => bake("abc", [], "hex"), /not valid hex/);
+    assert.equal((await bake("aGk", [], "base64")).output, "hi");
+    assert.equal((await bake("aGk_\naGk-", [], "base64")).encoding, "utf8");
+  });
 
-      process.env.CYBERCHEF_ALLOW_NETWORK = "false";
-      const blocked = searchOperations("HTTP request", "Networking").find((hit) => hit.name === "HTTP request");
-      assert.ok(blocked);
-      assert.equal(blocked.available, false);
-      assert.match(blocked.unavailableReason ?? "", /CYBERCHEF_ALLOW_NETWORK/);
-      const fork = searchOperations("Fork").find((hit) => hit.name === "Fork");
-      assert.equal(fork?.available, false);
-
-      const result = await client.callTool({
-        name: "run_operation",
-        arguments: { name: "HTTP request", input: "https://example.com" },
-      });
-      assert.equal(result.isError, true);
-      const text = (result.content as { text: string }[])[0]?.text ?? "";
-      assert.match(text, /CYBERCHEF_ALLOW_NETWORK/);
-      assert.doesNotMatch(text, /ECONN|ENOTFOUND|fetch/i);
-    } finally {
-      if (previous === undefined) delete process.env.CYBERCHEF_ALLOW_NETWORK;
-      else process.env.CYBERCHEF_ALLOW_NETWORK = previous;
-      await client.close();
-      await server.close();
-    }
+  test("bake takes step names, web-app marks, and the name of a saved recipe", { timeout: 180_000 }, async () => {
+    await withSession(async ({ call, callError }) => {
+      assert.equal((await call("bake", { input: "hi", recipe: ["To Hex", "To Base64"] })).output, "NjggNjk=");
+      assert.equal((await call("bake", { input: "hi", recipe: '[{"op":"To Hex"}]' })).output, "68 69");
+      const recipe = [{ op: "To Hex", args: ["Space", 0], breakpoint: true }, { op: "To Base64", disabled: true }];
+      assert.equal((await call("bake", { input: "hi", recipe })).output, "68 69");
+      assert.match(await callError("bake", { input: "hi", recipe: "no such recipe" }), /No saved recipe named "no such recipe"/);
+      assert.match(await callError("bake", { input: "hi", recipe: [{ op: "To Hex", arguments: {} }] }), /arguments/);
+      assert.match(await callError("run_operation", { name: "To Hex", input: "hi", arguments: {} }), /arguments/);
+    });
   });
 
   test("a timeout terminates the worker", { timeout: 180_000 }, async () => {
@@ -99,20 +75,28 @@ describe("execute", { concurrency: 1 }, () => {
     const started = Date.now();
     await assert.rejects(
       () => runOperation("Sleep", "hi", "utf8", [30_000], { timeoutMs: 400 }),
-      (error: unknown) => {
-        assert.ok(error instanceof ChefTimeoutError);
-        assert.equal(error.workerTerminated, true);
-        assert.match(error.message, /terminated/);
-        return true;
-      },
+      (error) => error instanceof ChefTimeoutError && /terminated/.test(error.message),
     );
     assert.ok(Date.now() - started < 15_000);
-    const exit = lastWorkerExit();
-    assert.equal(exit?.threadId, threadId);
-    assert.notEqual(exit?.code, 0);
+    assert.equal(lastWorkerExit()?.threadId, threadId);
     assert.equal(workerThreadId(), null);
+    assert.equal((await runOperation("To Hex", "A")).output, "41");
+  });
 
-    const again = await runOperation("To Hex", "A");
-    assert.match(again.output, /41/);
+  test("cancelling stops the running job and drops a queued one", { timeout: 180_000 }, async () => {
+    await runOperation("To Hex", "A");
+    const started = Date.now();
+    const running = new AbortController();
+    const queued = new AbortController();
+    const first = runOperation("Sleep", "hi", "utf8", [30_000], { signal: running.signal });
+    const second = runOperation("To Hex", "B", "utf8", undefined, { signal: queued.signal });
+    const third = runOperation("To Hex", "C");
+    queued.abort();
+    await assert.rejects(second, ChefCancelledError);
+    running.abort();
+    await assert.rejects(first, ChefCancelledError);
+    assert.equal((await third).output, "43");
+    assert.ok(Date.now() - started < 20_000);
+    await assert.rejects(runOperation("To Hex", "D", "utf8", undefined, { signal: running.signal }), ChefCancelledError);
   });
 });

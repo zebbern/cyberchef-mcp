@@ -1,6 +1,4 @@
-export const INPUT_ENCODINGS = ["utf8", "base64", "hex"] as const;
-
-export type InputEncoding = (typeof INPUT_ENCODINGS)[number];
+export type InputEncoding = "utf8" | "base64" | "hex";
 
 export type EncodedOutput = {
   output: string;
@@ -13,26 +11,32 @@ export type RecipeStep = {
   args?: unknown;
 };
 
-export type WorkerJob = {
-  id: number;
-  kind: "bake" | "magic";
-  input: string;
-  inputEncoding: InputEncoding;
-  recipe?: RecipeStep[];
-  depth?: number;
-  intensive?: boolean;
-  languageSupport?: boolean;
-  crib?: string;
+export type JobRequest =
+  | { kind: "bake"; input: string; inputEncoding: InputEncoding; recipe: RecipeStep[] }
+  | {
+    kind: "magic";
+    input: string;
+    inputEncoding: InputEncoding;
+    depth: number;
+    intensive: boolean;
+    languageSupport: boolean;
+    crib: string;
+  };
+
+export type WorkerJob = JobRequest & { id: number };
+
+/** Which recipe step failed, counted from 1, and the start of what it was given. */
+export type StepFailure = {
+  step: number;
+  of: number;
+  op: string;
+  received?: string;
 };
 
 export type WorkerResponse =
   | { id: number; ok: true; result: EncodedOutput }
-  | { id: number; ok: false; message: string; errorName?: string };
+  | { id: number; ok: false; message: string; failure?: StepFailure };
 
 export type WorkerControl =
   | { type: "ready" }
   | { type: "ready"; error: string };
-
-export function isInputEncoding(value: unknown): value is InputEncoding {
-  return value === "utf8" || value === "base64" || value === "hex";
-}

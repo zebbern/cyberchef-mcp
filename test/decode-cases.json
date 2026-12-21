@@ -1,0 +1,31 @@
+{
+  "plaintexts": {
+    "prose": "The quick brown fox met agent 47 at the old harbour before midnight.",
+    "short": "hello world",
+    "json": "{\"user\":\"admin\",\"role\":\"owner\",\"exp\":1797888768}",
+    "flag": "the answer is flag{n0t_s0_h4rd}",
+    "late flag": "Nothing to see in this first part of the message, or in the second part of it, and the reader has to go on for a good while longer than a hundred characters. flag{d33p}"
+  },
+  "encoded": [
+    { "label": "Base64", "text": "prose", "encode": ["To Base64"] },
+    { "label": "short Base64", "text": "short", "encode": ["To Base64"] },
+    { "label": "Base64 of JSON", "text": "json", "encode": ["To Base64"] },
+    { "label": "hex", "text": "prose", "encode": ["To Hex"] },
+    { "label": "Base32", "text": "prose", "encode": ["To Base32"] },
+    { "label": "URL encoding", "text": "json", "encode": [{ "op": "URL Encode", "args": [true] }] },
+    { "label": "double Base64", "text": "prose", "encode": ["To Base64", "To Base64"] },
+    { "label": "hex of Base64", "text": "prose", "encode": ["To Base64", "To Hex"] },
+    { "label": "Base64 of hex", "text": "prose", "encode": ["To Hex", "To Base64"] },
+    { "label": "gzip in Base64", "text": "prose", "encode": ["Gzip", "To Base64"] },
+    { "label": "zlib in Base64", "text": "prose", "encode": ["Zlib Deflate", "To Base64"] },
+    { "label": "raw deflate in Base64", "text": "prose", "encode": ["Raw Deflate", "To Base64"], "tool": "specialist" },
+    { "label": "Base58", "text": "prose", "encode": ["To Base58"], "tool": "specialist" },
+    { "label": "ROT13", "text": "prose", "encode": ["ROT13"], "tool": "specialist" },
+    { "label": "ROT by 7", "text": "prose", "encode": [{ "op": "ROT13", "args": [true, true, false, 7] }], "tool": "specialist" },
+    { "label": "one-byte XOR in hex", "text": "prose", "encode": [{ "op": "XOR", "args": [{ "option": "Hex", "string": "2a" }, "Standard", false] }, "To Hex"], "prefix": ["From Hex"], "tool": "specialist" },
+    { "label": "one-byte XOR in Base64", "text": "prose", "encode": [{ "op": "XOR", "args": [{ "option": "Hex", "string": "05" }, "Standard", false] }, "To Base64"], "prefix": ["From Base64"], "tool": "specialist" },
+    { "label": "ROT by 5 with a text crib", "text": "flag", "encode": [{ "op": "ROT13", "args": [true, true, false, 5] }], "crib": "flag{", "tool": "specialist" },
+    { "label": "ROT by 5 with a late regular-expression crib", "text": "late flag", "encode": [{ "op": "ROT13", "args": [true, true, false, 5] }], "crib": "flag\\{.*\\}", "tool": "specialist" }
+  ],
+  "notEncoded": ["The quick brown fox met agent 47 at the old harbour before midnight.", "hello", "Tr0ub4dor&3", "4d3d3031-a304-4fb4-a186-f8663d6119a1"]
+}

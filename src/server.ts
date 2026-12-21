@@ -2,402 +2,268 @@ import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import {
-  describeOperation,
-  listCategories,
-  loadCatalog,
-  searchOperations,
-} from "./catalog.ts";
-import { ChefInputError, ChefTimeoutError } from "./errors.ts";
-import { bake, magic, runOperation } from "./execute.ts";
-import { specialist } from "./specialist.ts";
+import { describeOperation, listCategories, loadCatalog, operationNames, searchOperations } from "./catalog.ts";
+import { bake, runOperation, shutdownWorkers } from "./execute.ts";
 import { runAcrossInput } from "./files.ts";
+import { magic } from "./magic.ts";
 import { deleteRecipe, listRecipes, loadRecipe, saveRecipe } from "./recipes.ts";
-import { ALWAYS_ON_TOOLS, createToolRegistry } from "./registry.ts";
+import { createToolRegistry } from "./registry.ts";
+import { inputFields, operationArgs, recipeSteps } from "./schema.ts";
+import { specialist } from "./specialist.ts";
+import { progressFor, respond, type ToolExtra } from "./tool.ts";
+
+/**
+ * How long work in progress may continue after the client closes stdin. Long enough for
+ * requests piped in by a shell: loading CyberChef alone takes several seconds.
+ */
+const DISCONNECT_GRACE_MS = 30_000;
 
 const { version: serverVersion } = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 ) as { version: string };
 
-function textResult(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
-}
+const INSTRUCTIONS = `CyberChef does exact encoding, decoding, encryption, hashing, compression and parsing. Use it instead of working such data out by hand.
+- Data in an unknown format: magic. If it finds nothing, or you know part of the plaintext, specialist.
+- One known operation: run_operation. Several steps: one bake call with every step.
+- Unsure of a name or argument: search_operations, then describe_operation. Errors also list what is accepted.
+- Large or binary data: inputPath and outputPath keep it out of the conversation.
+The recipe in a magic or specialist result works in bake and save_recipe as it is.`;
 
-function errorResult(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (!(error instanceof ChefInputError) && !(error instanceof ChefTimeoutError)) {
-    console.error(error);
-  }
-  return { isError: true as const, content: [{ type: "text" as const, text: message }] };
-}
+const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const SESSION = { ...READ, readOnlyHint: false };
+/** These can replace a file, when the caller sets overwrite. */
+const FILES = { ...SESSION, destructiveHint: true };
+
+const magicFields = {
+  depth: z.number().int().min(0).default(3).describe("How many decode steps Magic may chain."),
+  intensive: z.boolean().default(false).describe("Also try every one-byte XOR key, bit rotation and character encoding. Much slower."),
+  languageSupport: z.boolean().default(false).describe("Check for every language, not only the common ones."),
+  crib: z.string().default("").describe("Part of the plaintext, as text or a regular expression, such as flag{. Case is ignored. Only decodings that contain it count."),
+};
+
+const across = (extra: ToolExtra) => ({ signal: extra.signal, onProgress: progressFor(extra) });
 
 export function createChefServer(): McpServer {
   loadCatalog();
-  const server = new McpServer(
-    { name: "cyberchef", version: serverVersion },
-    {
-      instructions:
-        "Search or describe a CyberChef operation, then run_operation or bake. specialist tries Magic and then a short decoder ladder, with an optional prefix on every attempt. Pass input as text, or inputPath as a file or folder. outputPath writes the raw bytes to disk. save_recipe stores a recipe on disk; load_recipe returns it for a later bake. enable_category and enable_operations add cc_<slug> tools for the rest of the session; disable removes only those tools. Networking stays available unless CYBERCHEF_ALLOW_NETWORK=false.",
-    },
-  );
+  const server = new McpServer({ name: "cyberchef", version: serverVersion }, { instructions: INSTRUCTIONS });
   const registry = createToolRegistry(server);
-
-  server.registerTool(
-    "list_categories",
-    {
-      title: "List categories",
-      description: "List CyberChef categories and how many operations each one contains. An optional name is matched without case sensitivity, so Data Format matches Data format.",
-      inputSchema: {
-        name: z.string().optional().describe("Category name. Matching is case-insensitive. Omit to list every category."),
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    async ({ name }) => textResult({ categories: listCategories(name) }),
-  );
 
   server.registerTool(
     "search_operations",
     {
       title: "Search operations",
-      description: "Search the full CyberChef catalog, including Networking and operations the Node API cannot run. Each hit has name, category, description, and available.",
-      inputSchema: {
-        query: z.string().optional().describe("Case-insensitive match against the operation name and description. Omit to return the whole catalog."),
-        category: z.string().optional().describe("Category filter. Matching is case-insensitive."),
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description: "Find CyberChef operations by what they do, best match first: \"base64 decode\", \"hex to text\", \"sha256\". Each hit lists its argument names. Without a query, returns every operation name by category.",
+      inputSchema: z.object({
+        query: z.string().optional().describe("What the operation should do, or part of its name."),
+        category: z.string().optional().describe("Only this category."),
+        limit: z.number().int().min(1).max(50).default(10).describe("How many hits to return."),
+      }).strict(),
+      annotations: READ,
     },
-    async ({ query, category }) => textResult({ operations: searchOperations(query, category) }),
+    ({ query, category, limit }) => respond(() => (
+      query?.trim() ? searchOperations(query, { category, limit }) : { categories: operationNames(category) }
+    )),
   );
 
   server.registerTool(
     "describe_operation",
     {
       title: "Describe operation",
-      description: "Return the CyberChef help record for an operation: description, input type, output type, and arguments. Unavailable operations are still described.",
-      inputSchema: {
-        name: z.string().describe("Operation name. AES matches an AES operation; full names such as AES Encrypt are exact."),
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description: "What an operation does and its arguments, with defaults and accepted values. An argument of type \"encoded string\", such as a key, is { option, string }, where option says how string is written.",
+      inputSchema: z.object({ name: z.string().describe("Operation name, such as AES Decrypt.") }).strict(),
+      annotations: READ,
     },
-    async ({ name }) => {
-      try {
-        return textResult(await describeOperation(name));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ name }) => respond(() => describeOperation(name)),
   );
 
   server.registerTool(
     "run_operation",
     {
       title: "Run operation",
-      description: "Run one CyberChef operation by name without mounting it. Pass input, or inputPath for a file or folder. outputPath writes the raw bytes. args is the positional list used by saved recipes, or a named object. Output is JSON { output, encoding, type }.",
-      inputSchema: {
-        name: z.string().describe("Operation name."),
-        input: z.string().optional().describe("Data to process. Omit when inputPath is set."),
-        inputEncoding: z.enum(["utf8", "base64", "hex"]).default("utf8").describe("How to decode input. Ignored when inputPath is set."),
-        inputPath: z.string().optional().describe("File or folder to open as input. A folder runs the operation on each file, including nested files."),
-        outputPath: z.string().optional().describe("File path for one input, or a folder when inputPath is a folder. The raw bytes are written there."),
-        args: z.any().optional().describe("Positional argument list or named argument object. Omit to use defaults."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Run one CyberChef operation. Returns { output, encoding, type }; encoding is base64 when the result is binary.",
+      inputSchema: z.object({
+        name: z.string().describe("Operation name, such as From Base64."),
+        args: operationArgs,
+        ...inputFields,
+      }).strict(),
+      annotations: { ...FILES, openWorldHint: true },
     },
-    async ({ name, input, inputEncoding, inputPath, outputPath, args }) => {
-      try {
-        return textResult(await runAcrossInput({
-          input,
-          inputEncoding,
-          inputPath,
-          outputPath,
-          run: (data, encoding) => runOperation(name, data, encoding, args),
-        }));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ name, args, ...spec }, extra) => respond(() => runAcrossInput(
+      { ...spec, ...across(extra) },
+      (data, encoding) => runOperation(name, data, encoding, args, { signal: extra.signal }),
+    )),
   );
 
   server.registerTool(
     "bake",
     {
       title: "Bake recipe",
-      description: "Run a CyberChef recipe, the same { op, args } list the Node API, the web app, and load_recipe accept. Pass input, or inputPath for a file or folder. outputPath writes the raw bytes.",
-      inputSchema: {
-        input: z.string().optional().describe("Data to process. Omit when inputPath is set."),
-        inputEncoding: z.enum(["utf8", "base64", "hex"]).default("utf8").describe("How to decode input. Ignored when inputPath is set."),
-        inputPath: z.string().optional().describe("File or folder to open as input. A folder bakes each file, including nested files."),
-        outputPath: z.string().optional().describe("File path for one input, or a folder when inputPath is a folder. The raw bytes are written there."),
-        recipe: z.array(z.object({
-          op: z.string().describe("Operation name."),
-          args: z.any().optional().describe("Positional argument list or named argument object."),
-        })).describe("Recipe steps in order."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Run several CyberChef operations in order, each on the result of the one before. Takes recipes saved as JSON by the CyberChef web app. An error names the step that failed and what it was given.",
+      inputSchema: z.object({
+        recipe: z.union([recipeSteps, z.string()]).describe(
+          'Steps in order, such as [{"op": "From Base64"}, {"op": "Gunzip"}], or the name of a saved recipe.',
+        ),
+        ...inputFields,
+      }).strict(),
+      annotations: { ...FILES, openWorldHint: true },
     },
-    async ({ input, inputEncoding, inputPath, outputPath, recipe }) => {
-      try {
-        return textResult(await runAcrossInput({
-          input,
-          inputEncoding,
-          inputPath,
-          outputPath,
-          run: (data, encoding) => bake(data, recipe, encoding),
-        }));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ recipe, ...spec }, extra) => respond(() => {
+      const steps = typeof recipe === "string" ? loadRecipe(recipe).recipe : recipe;
+      return runAcrossInput(
+        { ...spec, ...across(extra) },
+        (data, encoding) => bake(data, steps, encoding, { signal: extra.signal }),
+      );
+    }),
   );
 
   server.registerTool(
     "magic",
     {
       title: "Magic",
-      description: "Run CyberChef Magic on input or on each file in inputPath. depth, intensive mode, extensive language support, and an optional crib filter the speculative decode. outputPath writes the raw bytes. This uses a longer timeout than bake.",
-      inputSchema: {
-        input: z.string().optional().describe("Data to inspect. Omit when inputPath is set."),
-        inputEncoding: z.enum(["utf8", "base64", "hex"]).default("utf8").describe("How to decode input. Ignored when inputPath is set."),
-        inputPath: z.string().optional().describe("File or folder to open as input. A folder runs Magic on each file, including nested files."),
-        outputPath: z.string().optional().describe("File path for one input, or a folder when inputPath is a folder. The raw bytes are written there."),
-        depth: z.number().int().min(0).default(3).describe("How many decode steps Magic may chain."),
-        intensive: z.boolean().default(false).describe("Intensive mode. Brute-forces more encodings and is much slower."),
-        languageSupport: z.boolean().default(false).describe("Extensive language support."),
-        crib: z.string().default("").describe("Known plaintext or regular expression used to filter results."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description: "Detect how data is encoded and decode it, through several layers if needed. Returns decoded, the recipe that worked, the full output, and other candidates with a preview. Start here with unknown data.",
+      inputSchema: z.object({ ...inputFields, ...magicFields }).strict(),
+      annotations: FILES,
     },
-    async ({ input, inputEncoding, inputPath, outputPath, depth, intensive, languageSupport, crib }) => {
-      try {
-        return textResult(await runAcrossInput({
-          input,
-          inputEncoding,
-          inputPath,
-          outputPath,
-          run: (data, encoding) => magic(data, {
-            inputEncoding: encoding,
-            depth,
-            intensive,
-            languageSupport,
-            crib,
-          }),
-        }));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ depth, intensive, languageSupport, crib, ...spec }, extra) => respond(() => runAcrossInput(
+      { ...spec, ...across(extra) },
+      (data, inputEncoding) => magic(data, { inputEncoding, depth, intensive, languageSupport, crib, signal: extra.signal }),
+    )),
   );
 
   server.registerTool(
     "specialist",
     {
       title: "Specialist",
-      description: "Run a short decode ladder. With no prefix the first attempt is Magic, then each common decoder followed by Magic. A prefix such as From Base64 is baked once and stays on every attempt. XOR Brute Force and ROT13 Brute Force are attempts of their own and are not followed by Magic. A crib match stops the ladder. candidates lists every attempt that produced output, and failures lists every attempt that did not, with its error.",
-      inputSchema: {
-        input: z.string().optional().describe("Data to inspect. Omit when inputPath is set."),
-        inputEncoding: z.enum(["utf8", "base64", "hex"]).default("utf8").describe("How to decode input. Ignored when inputPath is set."),
-        inputPath: z.string().optional().describe("File or folder to open as input. A folder runs the ladder on each file, including nested files."),
-        outputPath: z.string().optional().describe("File path for one input, or a folder when inputPath is a folder. The winning candidate's raw bytes are written there."),
-        prefix: z.array(z.object({
-          op: z.string().describe("Operation name."),
-          args: z.any().optional().describe("Positional argument list or named argument object."),
-        })).optional().describe("Steps baked once and kept in front of every attempt."),
-        depth: z.number().int().min(0).default(3).describe("How many decode steps Magic may chain on each Magic attempt."),
-        intensive: z.boolean().default(false).describe("Intensive mode for every Magic attempt. Brute-forces more encodings and is much slower."),
-        languageSupport: z.boolean().default(false).describe("Extensive language support for every Magic attempt."),
-        crib: z.string().default("").describe("Known plaintext or regular expression. A match stops the ladder."),
-        maxAttempts: z.number().int().min(1).optional().describe("How many ladder attempts to run. Omit to run the full ladder."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description: "Decode data that magic could not. Runs Magic, then forces each common decoder followed by Magic, then tries every one-byte XOR key and every ROT13 amount. Returns the same fields as magic, plus failures. Slower than magic, and much more reliable with a crib.",
+      inputSchema: z.object({
+        ...inputFields,
+        prefix: recipeSteps.optional().describe("Steps you already know come first. They run before every attempt."),
+        ...magicFields,
+        maxAttempts: z.number().int().min(1).optional().describe("Stop after this many attempts. The full ladder has 12."),
+      }).strict(),
+      annotations: FILES,
     },
-    async ({ input, inputEncoding, inputPath, outputPath, prefix, depth, intensive, languageSupport, crib, maxAttempts }) => {
-      try {
-        return textResult(await runAcrossInput({
-          input,
-          inputEncoding,
-          inputPath,
-          outputPath,
-          run: (data, encoding) => specialist(data, {
-            inputEncoding: encoding,
-            prefix,
-            depth,
-            intensive,
-            languageSupport,
-            crib,
-            maxAttempts,
-          }),
-        }));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ prefix, depth, intensive, languageSupport, crib, maxAttempts, ...spec }, extra) => respond(() => runAcrossInput(
+      { ...spec, ...across(extra) },
+      (data, inputEncoding, onProgress) => specialist(data, {
+        inputEncoding, prefix, depth, intensive, languageSupport, crib, maxAttempts, onProgress, signal: extra.signal,
+      }),
+    )),
   );
 
   server.registerTool(
-    "enable_category",
+    "list_categories",
     {
-      title: "Enable category",
-      description: "Mount every operation in a category as its own cc_<slug> tool for this session. The category name is matched without case sensitivity.",
-      inputSchema: {
-        category: z.string().describe("Category name, for example Data format or Encryption / Encoding."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      title: "List categories",
+      description: "CyberChef's categories and how many operations each has.",
+      inputSchema: z.object({ name: z.string().optional().describe("Only this category.") }).strict(),
+      annotations: READ,
     },
-    async ({ category }) => {
-      try {
-        return textResult({ mounted: await registry.enableCategory(category) });
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ name }) => respond(() => ({ categories: listCategories(name) })),
   );
-
-  server.registerTool(
-    "disable_category",
-    {
-      title: "Disable category",
-      description: "Remove the cc_<slug> tools mounted for a category. Search, bake, magic, specialist, recipe save/load, and the enable/disable tools stay registered.",
-      inputSchema: {
-        category: z.string().describe("Category name. Matching is case-insensitive."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    async ({ category }) => {
-      try {
-        return textResult({ removed: await registry.disableCategory(category) });
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "enable_operations",
-    {
-      title: "Enable operations",
-      description: "Mount only the named operations as cc_<slug> tools. Use this when a whole category would be larger than you need.",
-      inputSchema: {
-        names: z.array(z.string()).min(1).describe("Operation names to mount."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    async ({ names }) => {
-      try {
-        return textResult({ mounted: await registry.enableOperations(names) });
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "disable_operations",
-    {
-      title: "Disable operations",
-      description: "Remove cc_<slug> tools for the named operations. Always-on tools are never removed.",
-      inputSchema: {
-        names: z.array(z.string()).min(1).describe("Operation names to unmount."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    async ({ names }) => {
-      try {
-        return textResult({ removed: await registry.disableOperations(names) });
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
-  );
-
-  const recipeStep = z.object({
-    op: z.string().describe("Operation name."),
-    args: z.any().optional().describe("Positional argument list or named argument object."),
-  });
 
   server.registerTool(
     "save_recipe",
     {
       title: "Save recipe",
-      description: "Store a named recipe on disk. Saving the same name again replaces the stored steps. The file is CYBERCHEF_RECIPE_PATH, or ~/.cyberchef/recipes.json when that variable is unset.",
-      inputSchema: {
-        name: z.string().describe("Name used to load the recipe later. Matching ignores case."),
-        recipe: z.array(recipeStep).min(1).describe("Recipe steps in order, the same shape bake accepts."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description: "Store a recipe on disk under a name, for bake to run in any later session. Saving a name again replaces it.",
+      inputSchema: z.object({
+        name: z.string().describe("Name for the recipe. Case is ignored."),
+        recipe: recipeSteps.describe("Steps in order, as bake takes them."),
+      }).strict(),
+      annotations: FILES,
     },
-    async ({ name, recipe }) => {
-      try {
-        return textResult(saveRecipe(name, recipe));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ name, recipe }) => respond(() => saveRecipe(name, recipe)),
   );
 
   server.registerTool(
     "load_recipe",
     {
       title: "Load recipe",
-      description: "Return a previously saved recipe. Pass the recipe array to bake to run it. The name match ignores case.",
-      inputSchema: {
-        name: z.string().describe("Saved recipe name."),
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description: "Return the steps of a saved recipe, to read or change them. To only run it, give bake its name.",
+      inputSchema: z.object({ name: z.string().describe("Saved recipe name.") }).strict(),
+      annotations: READ,
     },
-    async ({ name }) => {
-      try {
-        return textResult(loadRecipe(name));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ name }) => respond(() => loadRecipe(name)),
   );
 
   server.registerTool(
     "list_recipes",
     {
       title: "List recipes",
-      description: "List saved recipe names and how many steps each one has.",
-      inputSchema: {},
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      description: "Saved recipe names and how many steps each has.",
+      inputSchema: z.object({}).strict(),
+      annotations: READ,
     },
-    async () => {
-      try {
-        return textResult({ recipes: listRecipes() });
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    () => respond(() => ({ recipes: listRecipes() })),
   );
 
   server.registerTool(
     "delete_recipe",
     {
       title: "Delete recipe",
-      description: "Remove one saved recipe from disk. The name match ignores case.",
-      inputSchema: {
-        name: z.string().describe("Saved recipe name."),
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      description: "Remove a saved recipe from disk.",
+      inputSchema: z.object({ name: z.string().describe("Saved recipe name.") }).strict(),
+      annotations: FILES,
     },
-    async ({ name }) => {
-      try {
-        return textResult(deleteRecipe(name));
-      } catch (error) {
-        return errorResult(error);
-      }
-    },
+    ({ name }) => respond(() => deleteRecipe(name)),
   );
 
-  const registered = new Set(ALWAYS_ON_TOOLS);
-  if (registered.size !== ALWAYS_ON_TOOLS.length) {
-    throw new Error("Always-on CyberChef tools must stay unique.");
-  }
+  server.registerTool(
+    "enable_operations",
+    {
+      title: "Enable operations",
+      description: "Add named operations as tools of their own, called cc_<name>, for this session. run_operation already runs every operation, so this only helps with one you call many times.",
+      inputSchema: z.object({ names: z.array(z.string()).min(1).describe("Operation names.") }).strict(),
+      annotations: SESSION,
+    },
+    ({ names }) => respond(() => ({ mounted: registry.enableOperations(names) })),
+  );
+
+  server.registerTool(
+    "disable_operations",
+    {
+      title: "Disable operations",
+      description: "Remove tools that enable_operations added.",
+      inputSchema: z.object({ names: z.array(z.string()).min(1).describe("Operation names.") }).strict(),
+      annotations: SESSION,
+    },
+    ({ names }) => respond(() => ({ removed: registry.disableOperations(names) })),
+  );
+
+  server.registerTool(
+    "enable_category",
+    {
+      title: "Enable category",
+      description: "Add every operation in a category as a cc_ tool. Some categories have over 50, which fills the tool list. Prefer enable_operations.",
+      inputSchema: z.object({ category: z.string().describe("Category name, such as Hashing.") }).strict(),
+      annotations: SESSION,
+    },
+    ({ category }) => respond(() => ({ mounted: registry.enableCategory(category) })),
+  );
+
+  server.registerTool(
+    "disable_category",
+    {
+      title: "Disable category",
+      description: "Remove tools that enable_category added.",
+      inputSchema: z.object({ category: z.string().describe("Category name.") }).strict(),
+      annotations: SESSION,
+    },
+    ({ category }) => respond(() => ({ removed: registry.disableCategory(category) })),
+  );
+
   return server;
 }
 
-export async function startStdioServer(): Promise<void> {
+export async function startStdioServer(graceMs = DISCONNECT_GRACE_MS): Promise<void> {
   const server = createChefServer();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  // The client is gone once stdin ends. The timer does not hold the process open, so
+  // it only fires, and cancels what is running, when work outlasts the grace period.
+  process.stdin.once("end", () => {
+    setTimeout(() => {
+      void server.close().then(shutdownWorkers);
+    }, graceMs).unref();
+  });
+  await server.connect(new StdioServerTransport());
 }
