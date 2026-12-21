@@ -1,9 +1,9 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { describeArgs, resolveArgs, type ArgDescription, type ChefArg } from "./arguments.ts";
+import { describeArgs, inputFormatIndex, resolveArgs, returnsBytes, type ArgDescription, type ChefArg } from "./arguments.ts";
 import { ChefInputError } from "./errors.ts";
-import type { RecipeStep } from "./protocol.ts";
+import type { RecipeStep, ResolvedStep } from "./protocol.ts";
 import { buildIndex, rank } from "./search.ts";
 import { networkAllowed } from "./settings.ts";
 import { plainText } from "./text.ts";
@@ -14,8 +14,16 @@ const NETWORK_DISABLED = "It uses the network, which CYBERCHEF_ALLOW_NETWORK tur
 /** The only operations that open a connection. The rest of Networking parses text. */
 const NETWORK_OPERATIONS = new Set(["HTTP request", "DNS over HTTPS"]);
 
-/** Not on CyberChef's exclusion list, but it throws unless it runs in a browser. */
-const BROWSER_OPERATIONS = ["Optical Character Recognition"];
+const FLOW_CONTROL = "It controls the web app's recipe, and here each step runs on its own.";
+
+/** Not on CyberChef's exclusion list, but they cannot run here either. */
+const UNAVAILABLE: Record<string, string> = {
+  "Optical Character Recognition": NODE_API_EXCLUSION,
+  Magic: "Use the magic tool. It returns the decoded data and the recipe.",
+  Register: `${FLOW_CONTROL} Put the value into the later step's arguments yourself.`,
+  Subsection: `${FLOW_CONTROL} Extract the part first, for example with Regular expression, and run the rest on that.`,
+  Return: `${FLOW_CONTROL} Leave out the steps after it.`,
+};
 
 /** Class-name list shipped with CyberChef. Used only if that file cannot be read. */
 const FALLBACK_EXCLUSIONS = [
@@ -161,7 +169,7 @@ function loadExclusions(): Set<string> {
     const found = [...source.matchAll(/"([^"]+)"/g)].map((match) => match[1]).filter((name): name is string => Boolean(name));
     if (found.length > 0) names = found;
   }
-  return new Set([...names, ...BROWSER_OPERATIONS].map(sanitiseName));
+  return new Set(names.map(sanitiseName));
 }
 
 function slug(name: string): string {
@@ -215,6 +223,8 @@ export function toolNameFor(name: string): string {
 }
 
 export function availabilityFor(operation: Operation): Availability {
+  const unavailableReason = UNAVAILABLE[operation.name];
+  if (unavailableReason) return { available: false, unavailableReason };
   if (loadCatalog().excluded.has(sanitiseName(operation.name))) {
     return { available: false, unavailableReason: NODE_API_EXCLUSION };
   }
@@ -269,10 +279,18 @@ function requireRunnable(name: string): Operation {
 }
 
 /** Check every step up front, so a typo in step 5 does not cost the first four. */
-export function resolveRecipe(recipe: RecipeStep[]): RecipeStep[] {
+export function resolveRecipe(recipe: RecipeStep[]): ResolvedStep[] {
   return recipe.map((step) => {
     const operation = requireRunnable(step.op);
-    return { op: operation.name, args: resolveArgs(operation.name, operation.args, step.args) };
+    const args = resolveArgs(operation.name, operation.args, step.args);
+    const inputFormatAt = inputFormatIndex(operation.args);
+    return {
+      op: operation.name,
+      args,
+      ...(inputFormatAt >= 0 ? { inputFormatAt } : {}),
+      ...(returnsBytes(operation.args, args) ? { returnsBytes: true } : {}),
+      ...(operation.name === "Render Markdown" || args.includes("HTML") ? { returnsHtml: true } : {}),
+    };
   });
 }
 

@@ -132,7 +132,11 @@ function coerceToggle(where: string, spec: ChefArg, given: unknown): { option: s
   let text = given;
   if (given && typeof given === "object") {
     const record = given as { option?: unknown; string?: unknown };
-    text = record.string ?? "";
+    // { "option": "UTF8", "value": "secret" } would otherwise run with an empty key.
+    if (Object.keys(record).some((key) => key !== "option" && key !== "string") || record.string === undefined) {
+      throw new ChefInputError(`${where} must be ${shape}.`);
+    }
+    text = record.string;
     if (record.option !== undefined) {
       const index = pick(options, String(record.option));
       if (index < 0) throw new ChefInputError(`${where} must be ${shape}.`);
@@ -154,7 +158,9 @@ function coerce(where: string, spec: ChefArg, given: unknown): unknown {
     case "populateOption":
     case "populateMultiOption": {
       const labels = choicesOf(spec.value).map((choice) => choice.label);
-      const index = pick(labels, String(given));
+      // Models often write a choice the way a key is written, as { "option": "Hex" }.
+      const named = given && typeof given === "object" ? (given as { option?: unknown }).option : given;
+      const index = pick(labels, String(named));
       if (index < 0) throw new ChefInputError(`${where} must be one of ${listed(labels)}.`);
       return labels[index];
     }
@@ -328,4 +334,19 @@ export function describeArgs(specs: ChefArg[]): ArgDescription[] {
         return [{ ...base, type: "string", ...extra }];
     }
   });
+}
+
+/** Where an operation such as AES Decrypt takes its input format: hex, or bytes as they are. */
+export function inputFormatIndex(specs: ChefArg[]): number {
+  return specs.findIndex((spec) => {
+    if (spec.type !== "option" || !/^input( type| format)?$/i.test(spec.name ?? "")) return false;
+    const labels = choicesOf(spec.value).map((choice) => choice.label);
+    return labels.includes("Hex") && (labels.includes("Raw") || labels.includes("Latin1"));
+  });
+}
+
+export function returnsBytes(specs: ChefArg[], values: unknown[]): boolean {
+  return specs.some((spec, index) => (
+    /^output( type| format| as| encoding)?$/i.test(spec.name ?? "") && ["Raw", "Latin1", "Raw hash"].includes(String(values[index]))
+  ));
 }

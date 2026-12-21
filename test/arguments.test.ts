@@ -25,6 +25,7 @@ describe("arguments", { concurrency: 1 }, () => {
     assert.deepEqual(resolve("From Base64", { alphabet: "A-Za-z0-9-_", removeNonAlphabetChars: "true" }), expected);
     assert.deepEqual(resolve("From Base64", ["A-Za-z0-9-_"]), expected);
     assert.deepEqual(resolve("From Base64", '{"Alphabet":"A-Za-z0-9-_"}'), expected);
+    assert.equal(resolve("AES Decrypt", { Input: { option: "Raw", string: "" } })[4], "Raw");
   });
 
   test("a suggestion's label works like its value", () => {
@@ -50,6 +51,10 @@ describe("arguments", { concurrency: 1 }, () => {
     assert.throws(() => resolve("AES Decrypt", { Key: { option: "Base64", string: "a b!" } }), /Key is not valid Base64/);
     assert.deepEqual(resolve("AES Decrypt", { Key: { option: "utf8", string: "my secret" } })[0], { option: "UTF8", string: "my secret" });
     assert.deepEqual(resolve("AES Decrypt", { Key: "00:11 0x22" })[0], { option: "Hex", string: "00:11 0x22" });
+    // A misspelt field would leave the key empty.
+    for (const Key of [{ option: "UTF8", value: "secret" }, { option: "UTF8" }, { option: "UTF8", string: "a", encoding: "x" }]) {
+      assert.throws(() => resolve("AES Decrypt", { Key }), /Key must be \{ "option": "Hex" \| .*"string": "\.\.\." \}/);
+    }
   });
 
   test("a repeated name goes to the argument that is in use", () => {
