@@ -1,5 +1,5 @@
 /**
- * CyberChef 11.5.0's postinstall calls grunt, which is not installed when the
+ * CyberChef's postinstall calls grunt, which is not installed when the
  * package is consumed as a dependency. The crypto-api and snackbarjs patches are
  * the postinstall steps that the Node API actually needs. The other patches let
  * operations run that fail otherwise: Argon2, LM Hash with Generate all hashes,
@@ -8,7 +8,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-const root = process.cwd();
+const root = path.resolve(import.meta.dirname, "..");
 
 function packageDirs(name) {
   const found = [];

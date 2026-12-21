@@ -1,16 +1,18 @@
 /**
- * Fetch CyberChef 11.5.0 without running its postinstall.
+ * Fetch the CyberChef release named in cyberchef.json without running its postinstall.
  * That script calls grunt and fails when CyberChef is installed as a dependency.
  * repair-cyberchef.mjs applies the patches the Node API needs.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { findNpm } from "./find-npm.mjs";
 
-const VERSION = "11.5.0";
-// dist.integrity published by the npm registry for cyberchef@11.5.0.
-const INTEGRITY = "sha512-EsclfT09jkxWSp7+j0lPmorVDSuiJcCqe6G5RlglV2mWzav3EKrVn25gLKhMyHu7EStCAsRWJbnmj/97oMNA2A==";
+// The integrity is dist.integrity from the npm registry. update-cyberchef.mjs writes both.
+const { version: VERSION, integrity: INTEGRITY } = JSON.parse(
+  readFileSync(path.join(import.meta.dirname, "cyberchef.json"), "utf8"),
+);
 const root = path.resolve(import.meta.dirname, "..");
 const destination = path.join(root, "node_modules", "cyberchef");
 const packagePath = path.join(destination, "package.json");
@@ -60,26 +62,10 @@ if (installedVersion() !== VERSION) {
   process.exit(1);
 }
 
-function npmCli() {
-  // npm_execpath is set inside lifecycle scripts. Windows installs keep npm in
-  // node_modules, Linux and macOS (including hosted runners) in lib/node_modules.
-  const nodeDir = path.dirname(process.execPath);
-  const candidates = [
-    process.env.npm_execpath,
-    path.join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
-    path.join(nodeDir, "lib", "node_modules", "npm", "bin", "npm-cli.js"),
-  ];
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  console.error("install-cyberchef: npm was not found next to node.");
-  process.exit(1);
-}
-
 console.error("install-cyberchef: installing CyberChef dependencies without lifecycle scripts");
-execFileSync(process.execPath, [npmCli(), "install", "--ignore-scripts", "--omit=dev", "--no-fund", "--no-audit"], {
-  cwd: destination,
-  stdio: "inherit",
-  env: process.env,
-});
+const npmArgs = ["install", "--ignore-scripts", "--omit=dev", "--no-fund", "--no-audit"];
+const options = { cwd: destination, stdio: "inherit", env: process.env };
+const npm = findNpm();
+if (npm) execFileSync(process.execPath, [npm, ...npmArgs], options);
+else execSync(`npm ${npmArgs.join(" ")}`, options);
 console.error(`install-cyberchef: extracted cyberchef ${VERSION}`);

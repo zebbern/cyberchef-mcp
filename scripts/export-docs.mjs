@@ -2,7 +2,7 @@
  * Write docs/tools.json and docs/operations.json from the running server.
  * tools.json is the MCP tool list. operations.json is every catalog operation and its arguments.
  */
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -41,10 +41,11 @@ writeJson("tools.json", {
   },
 });
 
+const { version } = JSON.parse(readFileSync(path.join(import.meta.dirname, "cyberchef.json"), "utf8"));
 const operations = loadCatalog().operations.map(({ name }) => describeOperation(name));
 
 writeJson("operations.json", {
-  source: "CyberChef 11.5.0 Categories.json and OperationConfig.json",
+  source: `CyberChef ${version} Categories.json and OperationConfig.json`,
   count: operations.length,
   operations,
 });

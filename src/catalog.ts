@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describeArgs, inputFormatIndex, resolveArgs, returnsBytes, type ArgDescription, type ChefArg } from "./arguments.ts";
 import { ChefInputError } from "./errors.ts";
 import type { RecipeStep, ResolvedStep } from "./protocol.ts";
@@ -91,8 +92,18 @@ function sanitiseName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+function cyberchefEntry(): string {
+  try {
+    return createRequire(import.meta.url).resolve("cyberchef");
+  } catch (error) {
+    // pnpm, bun and --ignore-scripts skip the script that downloads it.
+    const packageRoot = fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/, "");
+    throw new Error(`CyberChef is not installed, because this package's install script did not run. Run: npm run postinstall --prefix "${packageRoot}"`, { cause: error });
+  }
+}
+
 function cyberchefRoot(): string {
-  const entry = createRequire(import.meta.url).resolve("cyberchef");
+  const entry = cyberchefEntry();
   let dir = path.dirname(entry);
   while (true) {
     const pkgPath = path.join(dir, "package.json");
