@@ -16,6 +16,9 @@ type Indexed = {
 /** Words people use that CyberChef names differently. */
 const SYNONYMS: Record<string, string[]> = {
   decode: ["from", "parse", "unescape", "decompress"],
+  parse: ["decode"],
+  escape: ["encode"],
+  unescape: ["decode"],
   decoder: ["decode", "from"],
   encode: ["to", "escape"],
   encoder: ["encode", "to"],
@@ -29,11 +32,23 @@ const SYNONYMS: Record<string, string[]> = {
   deflate: ["compress"],
   percent: ["url"],
   uri: ["url"],
+  url: ["uri"],
+  b64: ["base64"],
+  "3des": ["triple"],
+  tripledes: ["triple"],
   regex: ["regular"],
   regexp: ["regular"],
+  identify: ["analyse", "detect"],
+  detect: ["analyse", "identify"],
+  analyze: ["analyse"],
+  analysis: ["analyse", "distribution"],
+  substitute: ["replace"],
+  extract: ["regular"],
   epoch: ["unix"],
   beautify: ["pretty", "format"],
   prettify: ["beautify"],
+  pretty: ["beautify"],
+  format: ["beautify"],
   checksum: ["crc", "hash"],
   uppercase: ["upper"],
   lowercase: ["lower"],
@@ -44,8 +59,8 @@ const SYNONYMS: Record<string, string[]> = {
   sha512: ["sha2"],
 };
 
-const FILLER = new Set(["a", "an", "the", "of", "in", "into", "using", "with", "for", "and", "or", "convert", "string", "data", "my", "how", "operation"]);
-const PLAIN = new Set(["text", "string", "ascii", "plain", "plaintext", "bytes", "raw", "utf8", "binary"]);
+const FILLER = new Set(["a", "an", "the", "of", "in", "into", "using", "with", "for", "and", "or", "as", "convert", "string", "data", "my", "how", "operation"]);
+const PLAIN = new Set(["text", "string", "ascii", "plain", "plaintext", "bytes", "raw", "utf8"]);
 
 /** SHA-256 is searched as sha256, sha and 256. */
 function words(text: string): string[] {
@@ -82,8 +97,11 @@ function termScore(entry: Indexed, term: string): number {
   return Math.max(wordScore(entry, term), ...synonyms);
 }
 
+/** Matching one more word of the query counts for more than matching a word better. */
+const PER_WORD = 6;
+
 /** Names of matching operations, best first. */
-export function rank(index: Indexed[], query: string): string[] {
+export function rank(index: Indexed[], query: string, allowed?: Set<string>): string[] {
   const asked = words(query);
   if (asked.length === 0) return [];
   const phrase = asked.join(" ");
@@ -94,22 +112,32 @@ export function rank(index: Indexed[], query: string): string[] {
   const target = conversion ? words(conversion[2]!).filter((word) => !PLAIN.has(word)).join(" ") : "";
   const wanted = new Set([source && `from ${source}`, target && `to ${target}`].filter(Boolean));
 
+  // "epoch to date" means From UNIX Timestamp.
+  const started = (SYNONYMS[source] ?? []).map((word) => `from ${word} `);
+
   let terms = asked.filter((word) => !FILLER.has(word));
   if (conversion) terms = terms.filter((word) => word !== "to" && word !== "from" && !PLAIN.has(word));
   if (terms.length === 0) terms = asked;
 
   const scored = index.flatMap((entry) => {
-    const scores = terms.map((term) => termScore(entry, term));
-    const matched = scores.filter((score) => score > 0).length;
-    if (matched === 0) return [];
+    if (allowed && !allowed.has(entry.name)) return [];
+    const found = terms.map((term) => {
+      const score = termScore(entry, term);
+      // "encode text as base64" and "replace text" are not about text.
+      return score === 0 || PLAIN.has(term) ? score / 4 : score + PER_WORD;
+    });
+    if (found.every((score) => score === 0)) return [];
     const name = entry.nameWords.join(" ");
-    const bonus = (name === phrase ? 100 : 0) + (wanted.has(name) ? 50 : 0) + (name.includes(phrase) ? 5 : 0);
-    return [{ name: entry.name, matched, score: scores.reduce((sum, score) => sum + score, bonus) }];
+    const bonus = (name === phrase ? 100 : 0)
+      + (wanted.has(name) ? 50 : 0)
+      + (started.some((start) => name.startsWith(start)) ? 10 : 0)
+      + (name.includes(phrase) ? 5 : 0);
+    return [{ name: entry.name, score: found.reduce((sum, score) => sum + score, bonus) }];
   });
-  // Prefer operations that match every word, and drop the rest when there are any.
-  const most = Math.max(0, ...scored.map((entry) => entry.matched));
+  const best = Math.max(0, ...scored.map((entry) => entry.score));
   return scored
-    .filter((entry) => entry.matched === most || entry.score >= 50)
+    // An exact name does not make the other good matches worse.
+    .filter((entry) => entry.score >= 50 || entry.score > Math.min(best, 16 * terms.length) / 2)
     .sort((left, right) => right.score - left.score
       || left.name.length - right.name.length
       || left.name.localeCompare(right.name))

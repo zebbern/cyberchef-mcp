@@ -299,10 +299,10 @@ export function searchOperations(query: string, options: { category?: string; li
   total: number;
   operations: OperationHit[];
 } {
-  const allowed = options.category?.trim() ? new Set(requireCategory(options.category).operations) : undefined;
-  const found = rank(loadCatalog().index, query)
-    .map((name) => requireOperation(name))
-    .filter((operation) => !allowed || allowed.has(operation));
+  const allowed = options.category?.trim()
+    ? new Set(requireCategory(options.category).operations.map((operation) => operation.name))
+    : undefined;
+  const found = rank(loadCatalog().index, query, allowed).map((name) => requireOperation(name));
   return {
     total: found.length,
     operations: found.slice(0, options.limit ?? 10).map((operation) => {

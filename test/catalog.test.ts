@@ -46,6 +46,20 @@ describe("catalog", { concurrency: 1 }, () => {
     assert.equal(best("text to hex"), "To Hex");
     assert.equal(best("caesar cipher"), "Caesar Box Cipher");
     assert.deepEqual(searchOperations("hex to base64").operations.slice(0, 2).map((hit) => hit.name), ["From Hex", "To Base64"]);
+    assert.equal(best("text to binary"), "To Binary");
+    assert.equal(best("binary to text"), "From Binary");
+    assert.equal(best("encode text as base64"), "To Base64");
+    assert.equal(best("b64 decode"), "From Base64");
+    assert.equal(best("regex extract"), "Regular expression");
+    assert.equal(best("replace text"), "Find / Replace");
+    assert.equal(best("frequency analysis"), "Frequency distribution");
+    assert.equal(best("url escape"), "URL Encode");
+    assert.equal(best("3des decrypt"), "Triple DES Decrypt");
+    assert.equal(best("parse url"), "Parse URI");
+    assert.equal(best("jwt parse"), "JWT Decode");
+    assert.equal(best("identify hash"), "Analyse hash");
+    assert.equal(best("epoch to date"), "From UNIX Timestamp");
+    assert.equal(best("format json"), "JSON Beautify");
     assert.deepEqual(searchOperations("qwertyzzz"), { total: 0, operations: [] });
   });
 
@@ -57,6 +71,8 @@ describe("catalog", { concurrency: 1 }, () => {
     assert.equal(new Set(names).size, names.length);
     assert.deepEqual(searchOperations("From Base64").operations[0]?.args, ["Alphabet", "Remove non-alphabet chars", "Strict mode"]);
     assert.ok(searchOperations("aes", { category: "Hashing" }).operations.every((hit) => hit.name !== "AES Decrypt"));
+    // The best match overall is in another category, which must not hide this one.
+    assert.equal(searchOperations("json format", { category: "Data format" }).operations[0]?.name.includes("JSON"), true);
   });
 
   test("searching without a query returns names only", async () => {
@@ -74,6 +90,9 @@ describe("catalog", { concurrency: 1 }, () => {
       assert.equal(hit?.name, name);
       assert.equal(hit.available, false);
       assert.match(hit.unavailableReason ?? "", /outside the web app/);
+    }
+    for (const [name, reason] of [["Magic", /magic tool/], ["Register", /later step's arguments/], ["Subsection", /each step runs on its own/]] as const) {
+      assert.match(describeOperation(name).unavailableReason ?? "", reason);
     }
   });
 
