@@ -192,7 +192,7 @@ export function createChefServer(): McpServer {
     "specialist",
     {
       title: "Specialist",
-      description: "Run a short decode ladder. With no prefix the first attempt is Magic, then each common decoder followed by Magic. A prefix such as From Base64 is baked once and stays on every attempt. XOR Brute Force and ROT13 Brute Force are attempts of their own and are not followed by Magic. A crib match stops the ladder. The result lists every attempt that produced output.",
+      description: "Run a short decode ladder. With no prefix the first attempt is Magic, then each common decoder followed by Magic. A prefix such as From Base64 is baked once and stays on every attempt. XOR Brute Force and ROT13 Brute Force are attempts of their own and are not followed by Magic. A crib match stops the ladder. candidates lists every attempt that produced output, and failures lists every attempt that did not, with its error.",
       inputSchema: {
         input: z.string().optional().describe("Data to inspect. Omit when inputPath is set."),
         inputEncoding: z.enum(["utf8", "base64", "hex"]).default("utf8").describe("How to decode input. Ignored when inputPath is set."),

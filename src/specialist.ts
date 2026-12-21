@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { assertRunnable } from "./catalog.ts";
-import { ChefInputError, ChefTimeoutError } from "./errors.ts";
+import { ChefInputError, ChefWorkerError, errorMessage } from "./errors.ts";
 import { bake, bakeTimeoutMs, magic, magicTimeoutMs } from "./execute.ts";
 import type { EncodedOutput, InputEncoding, RecipeStep } from "./protocol.ts";
 
@@ -41,11 +41,19 @@ export type SpecialistCandidate = {
   matchedCrib: boolean;
 };
 
+export type AttemptFailure = {
+  recipe: RecipeStep[];
+  error: string;
+};
+
 export type SpecialistResult = EncodedOutput & {
   hit: boolean;
   reason: "crib" | "local";
   recipe: RecipeStep[];
   candidates: SpecialistCandidate[];
+  failures?: AttemptFailure[];
+  truncated?: boolean;
+  remainingAttempts?: number;
 };
 
 export type Collected = {
@@ -167,14 +175,15 @@ const CRIB_REGEX_SOURCE = `
   const { parentPort } = require("node:worker_threads");
   parentPort.on("message", ({ crib, sample }) => {
     let matched = false;
-    try { matched = new RegExp(crib).test(sample); } catch {}
+    try { matched = new RegExp(crib, "i").test(sample); } catch {}
     parentPort.postMessage(matched);
   });
 `;
 
+// Case is ignored because Magic and the brute-force operations ignore it.
 export async function outputMatchesCrib(output: string, crib: string): Promise<boolean> {
   if (crib.trim() === "") return false;
-  if (output.includes(crib)) return true;
+  if (output.toLowerCase().includes(crib.toLowerCase())) return true;
   const sample = output.length > REGEX_SAMPLE_CHARS ? output.slice(0, REGEX_SAMPLE_CHARS) : output;
   return new Promise((resolve) => {
     let settled = false;
@@ -192,6 +201,24 @@ export async function outputMatchesCrib(output: string, crib: string): Promise<b
     worker.on("error", () => finish(false));
     worker.postMessage({ crib, sample });
   });
+}
+
+function magicReport(output: string): unknown[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(output);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Magic tests the crib on the decoded data and drops every result that misses,
+// so a non-empty report is a match. Searching the report text would miss a crib
+// that JSON escapes, such as one with a quote or a line break.
+async function attemptMatchesCrib(attempt: Attempt, output: string, crib: string): Promise<boolean> {
+  if (crib.trim() === "") return false;
+  const report = attempt.kind === "brute" ? undefined : magicReport(output);
+  return report ? report.length > 0 : outputMatchesCrib(output, crib);
 }
 
 function stageEncoding(result: EncodedOutput): InputEncoding {
@@ -266,6 +293,7 @@ function present(ranked: { reason: "crib" | "local"; ordered: Collected[] }): Sp
   };
 }
 
+/** Returns "deadline" when the ladder budget is spent. A failed step throws. */
 async function runAttempt(
   attempt: Attempt,
   current: Stage,
@@ -274,72 +302,19 @@ async function runAttempt(
   take: (cap: number) => number | undefined,
   bakeCap: number,
   magicCap: number,
-): Promise<Produced | "timeout" | "skip"> {
-  switch (attempt.kind) {
-    case "magic": {
-      const timeoutMs = take(magicCap);
-      if (timeoutMs === undefined) return "timeout";
-      try {
-        const result = await runners.magic(current.input, {
-          inputEncoding: current.inputEncoding,
-          depth: settings.depth,
-          intensive: settings.intensive,
-          languageSupport: settings.languageSupport,
-          crib: settings.crib,
-          timeoutMs,
-        });
-        return { recipe: attempt.recipe, output: result.output, encoding: result.encoding, type: result.type };
-      } catch (error) {
-        if (error instanceof ChefTimeoutError) return "timeout";
-        return "skip";
-      }
-    }
-    case "bake-then-magic": {
-      let source = current;
-      if (attempt.step) {
-        const timeoutMs = take(bakeCap);
-        if (timeoutMs === undefined) return "timeout";
-        try {
-          const baked = await runners.bake(current.input, [attempt.step], current.inputEncoding, timeoutMs);
-          source = { input: baked.output, inputEncoding: stageEncoding(baked) };
-        } catch (error) {
-          if (error instanceof ChefTimeoutError) return "timeout";
-          return "skip";
-        }
-      }
-      const timeoutMs = take(magicCap);
-      if (timeoutMs === undefined) return "timeout";
-      try {
-        const result = await runners.magic(source.input, {
-          inputEncoding: source.inputEncoding,
-          depth: settings.depth,
-          intensive: settings.intensive,
-          languageSupport: settings.languageSupport,
-          crib: settings.crib,
-          timeoutMs,
-        });
-        return { recipe: attempt.recipe, output: result.output, encoding: result.encoding, type: result.type };
-      } catch (error) {
-        if (error instanceof ChefTimeoutError) return "timeout";
-        return "skip";
-      }
-    }
-    case "brute": {
-      const timeoutMs = take(bakeCap);
-      if (timeoutMs === undefined) return "timeout";
-      try {
-        const result = await runners.bake(current.input, [attempt.step], current.inputEncoding, timeoutMs);
-        return { recipe: attempt.recipe, output: result.output, encoding: result.encoding, type: result.type };
-      } catch (error) {
-        if (error instanceof ChefTimeoutError) return "timeout";
-        return "skip";
-      }
-    }
-    default: {
-      const unknown: never = attempt;
-      throw new Error(`Unknown specialist attempt: ${JSON.stringify(unknown)}`);
-    }
+): Promise<Produced | "deadline"> {
+  let source = current;
+  if (attempt.kind !== "magic" && attempt.step) {
+    const timeoutMs = take(bakeCap);
+    if (timeoutMs === undefined) return "deadline";
+    const baked = await runners.bake(current.input, [attempt.step], current.inputEncoding, timeoutMs);
+    if (attempt.kind === "brute") return { recipe: attempt.recipe, ...baked };
+    source = { input: baked.output, inputEncoding: stageEncoding(baked) };
   }
+  const timeoutMs = take(magicCap);
+  if (timeoutMs === undefined) return "deadline";
+  const result = await runners.magic(source.input, { ...settings, inputEncoding: source.inputEncoding, timeoutMs });
+  return { recipe: attempt.recipe, ...result };
 }
 
 export async function runLadder(request: LadderRequest, runners: LadderRunners): Promise<SpecialistResult> {
@@ -367,22 +342,43 @@ export async function runLadder(request: LadderRequest, runners: LadderRunners):
   let current: Stage = { input: request.input, inputEncoding: request.inputEncoding };
   if (prefix.length > 0) {
     const timeoutMs = take(bakeCap);
-    if (timeoutMs === undefined) return emptyResult();
+    if (timeoutMs === undefined) {
+      return { ...emptyResult(), truncated: true, remainingAttempts: Math.min(maxAttempts, attempts.length) };
+    }
     const prefixed = await runners.bake(current.input, prefix, current.inputEncoding, timeoutMs);
     current = { input: prefixed.output, inputEncoding: stageEncoding(prefixed) };
   }
 
   const collected: Collected[] = [];
-  for (const attempt of attempts.slice(0, maxAttempts)) {
-    const produced = await runAttempt(attempt, current, settings, runners, take, bakeCap, magicCap);
-    if (produced === "timeout") break;
-    if (produced === "skip") continue;
-    const matchedCrib = await outputMatchesCrib(produced.output, settings.crib);
+  const failures: AttemptFailure[] = [];
+  let workerError: ChefWorkerError | undefined;
+  let remainingAttempts = 0;
+  const planned = attempts.slice(0, maxAttempts);
+  for (const [index, attempt] of planned.entries()) {
+    let produced: Produced | "deadline";
+    try {
+      produced = await runAttempt(attempt, current, settings, runners, take, bakeCap, magicCap);
+    } catch (error) {
+      failures.push({ recipe: attempt.recipe, error: errorMessage(error) });
+      if (error instanceof ChefWorkerError) workerError = error;
+      continue;
+    }
+    if (produced === "deadline") {
+      remainingAttempts = planned.length - index;
+      break;
+    }
+    const matchedCrib = await attemptMatchesCrib(attempt, produced.output, settings.crib);
     collected.push({ ...produced, matchedCrib, order: collected.length });
     if (matchedCrib) break;
   }
 
-  return present(await rankCandidates(collected, { input: request.input }));
+  // A broken worker must not read as "nothing decoded".
+  if (collected.length === 0 && workerError) throw workerError;
+  return {
+    ...present(await rankCandidates(collected, { input: request.input })),
+    ...(failures.length > 0 ? { failures } : {}),
+    ...(remainingAttempts > 0 ? { truncated: true, remainingAttempts } : {}),
+  };
 }
 
 export async function specialist(

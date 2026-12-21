@@ -25,7 +25,7 @@ Mounted tools are named `cc_` plus a slug of the operation name. Disabling remov
 `run_operation`, `bake`, `magic`, `specialist`, and mounted tools take one of these:
 
 - `input` plus `inputEncoding`: `utf8` (default), `base64`, or `hex`.
-- `inputPath`: a file, or a folder. A folder runs the same operation or recipe on each file, including nested files, up to 200 files. File bytes are used as-is, so `inputEncoding` is ignored. A folder stops at `CYBERCHEF_FOLDER_TIMEOUT_MS`; the result keeps what ran, with `truncated: true` and `remainingFiles`.
+- `inputPath`: a file, or a folder. A folder runs the same operation or recipe on each file, including nested files, up to 200 files. File bytes are used as-is, so `inputEncoding` is ignored. A folder stops at `CYBERCHEF_FOLDER_TIMEOUT_MS`; the result keeps what ran, with `truncated: true` and `remainingFiles`. A file that fails is listed in `failures` with its `inputPath` and `error`, and the other files still run.
 
 Pass `input` or `inputPath`, not both.
 
@@ -49,21 +49,21 @@ A name is a non-empty string without path separators.
 
 `languageSupport` is extensive language support. The default is `false`.
 
-`crib` is known plaintext or a regular expression used to keep matching results. The default is empty. A crib regex is matched against the first 10,000 characters of a candidate and stops after 250 ms.
+`crib` is known plaintext or a regular expression used to keep matching results. The default is empty. Case is ignored.
 
 ## Specialist
 
 `specialist` runs a short ladder and returns every attempt that produced output. With no prefix, the first attempt is Magic. Each later attempt bakes one undo operation, then runs Magic. The undo operations are From Base64, From Base32, From Base58, From Hex, URL Decode, From Quoted Printable, Gunzip, Zlib Inflate, and Raw Inflate. XOR Brute Force and ROT13 Brute Force run after those, without a following Magic step. Each one already returns a report of many keys.
 
-A prefix is a recipe. It is baked once and stays on every attempt. The first attempt is that prefix, then Magic. An undo operation that is already the last prefix step is skipped. An unknown prefix operation fails the call. A later decoder that throws is skipped.
+A prefix is a recipe. It is baked once and stays on every attempt. The first attempt is that prefix, then Magic. An undo operation that is already the last prefix step is skipped. An unknown prefix operation fails the call. An attempt that throws or times out is listed in `failures` with its `recipe` and `error`, and the next attempt still runs. If the CyberChef worker itself fails and nothing was decoded, the call returns that error.
 
-`maxAttempts` limits how many attempts run. Omit it to run the full ladder. `depth`, `intensive`, `languageSupport`, and `crib` are passed to every Magic call. The same crib is passed to the brute-force operations. A crib match stops the ladder. Magic returning a result is not itself a match. `hit` is true only when a candidate contains the crib.
+`maxAttempts` limits how many attempts run. Omit it to run the full ladder. `depth`, `intensive`, `languageSupport`, and `crib` are passed to every Magic call. The same crib is passed to the brute-force operations. A crib match stops the ladder. Case is ignored. Magic tests the crib against the decoded data and drops results that miss, so with a crib, any Magic result is a match. For the brute-force operations, a crib regex is matched against the first 10,000 characters and stops after 250 ms. Without a crib, `hit` is always false.
 
 The top-level `output`, `encoding`, and `type` are the winning candidate, so `outputPath` writes those bytes. `candidates` lists `rank`, `recipe`, `output`, `encoding`, `type`, and `matchedCrib`. `reason` is `crib` when a candidate matched the crib, otherwise `local`.
 
 Local order puts a crib match first, then UTF-8 output that differs from the input, then the attempt order.
 
-The ladder stops at `CYBERCHEF_SPECIALIST_TIMEOUT_MS`. The default is `180000`. Each Magic call uses the remaining time, capped by `CYBERCHEF_MAGIC_TIMEOUT_MS`. A folder runs the ladder on each file, up to 200 files.
+The ladder stops at `CYBERCHEF_SPECIALIST_TIMEOUT_MS`. The default is `180000`. The result keeps what ran, with `truncated: true` and `remainingAttempts`. Each Magic call uses the remaining time, capped by `CYBERCHEF_MAGIC_TIMEOUT_MS`. A folder runs the ladder on each file, up to 200 files.
 
 Magic is a flow-control operation, so a candidate recipe that contains Magic cannot be passed to `bake`. Replay the earlier steps with `bake`, then call `magic`.
 

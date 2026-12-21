@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { ChefInputError, ChefTimeoutError } from "../src/errors.ts";
+import { ChefInputError, ChefTimeoutError, ChefWorkerError } from "../src/errors.ts";
 import { shutdownWorkers } from "../src/execute.ts";
 import type { EncodedOutput, InputEncoding, RecipeStep } from "../src/protocol.ts";
 import { createChefServer } from "../src/server.ts";
@@ -160,24 +160,50 @@ describe("specialist ladder", { concurrency: 1 }, () => {
     assert.deepEqual(magicEncodings, ["base64", "utf8"]);
   });
 
-  test("a timeout stops the ladder and keeps earlier candidates", async () => {
+  test("a timed-out attempt is reported and the next attempt still runs", async () => {
     const result = await runLadder({
       input: "blob",
       inputEncoding: "utf8",
+      crib: "flag{",
       maxAttempts: 3,
     }, runners({
       magic: async (input) => {
-        if (input === "next") throw new ChefTimeoutError(1);
-        return text("first");
+        if (input === "blob") throw new ChefTimeoutError(1);
+        return text("flag{ok}");
       },
       bake: async () => text("next"),
     }));
-    assert.deepEqual(result.candidates.map((candidate) => candidate.output), ["first"]);
-    assert.equal(result.reason, "local");
+    assert.equal(result.hit, true);
+    assert.equal(result.output, "flag{ok}");
+    assert.deepEqual(result.failures?.map((failure) => failure.recipe.map((step) => step.op)), [["Magic"]]);
+    assert.match(result.failures?.[0]?.error ?? "", /timed out/);
+    assert.equal(result.truncated, undefined);
+  });
+
+  test("a broken worker fails the call instead of reading as no result", async () => {
+    const broken = async () => {
+      throw new ChefWorkerError("CyberChef worker did not finish loading.");
+    };
+    await assert.rejects(
+      () => runLadder({ input: "blob", inputEncoding: "utf8" }, { bake: broken, magic: broken }),
+      ChefWorkerError,
+    );
+  });
+
+  test("a non-empty Magic report is a crib match and an empty one is not", async () => {
+    const ladder = (report: string, crib: string) => runLadder(
+      { input: "blob", inputEncoding: "utf8", crib, maxAttempts: 1 },
+      runners({ magic: async () => text(report) }),
+    );
+    assert.equal((await ladder(JSON.stringify([{ data: 'say "hi"' }]), '"hi"')).hit, true);
+    assert.equal((await ladder("[]", "\\[")).hit, false);
+    assert.equal((await ladder(JSON.stringify([{ data: "anything" }]), "")).hit, false);
   });
 
   test("a regular-expression crib matches when the literal text does not", async () => {
     assert.equal(await outputMatchesCrib("flag{hi}", "flag\\{[a-z]+\\}"), true);
+    assert.equal(await outputMatchesCrib("FLAG{HI}", "flag{hi}"), true);
+    assert.equal(await outputMatchesCrib("FLAG{HI}", "flag\\{[a-z]+\\}"), true);
     assert.equal(await outputMatchesCrib("nope", "flag{"), false);
     assert.equal(await outputMatchesCrib("flag{hi}", ""), false);
   });
@@ -293,6 +319,7 @@ describe("specialist ladder", { concurrency: 1 }, () => {
     assert.equal(result.reason, "local");
     assert.equal(result.output, "");
     assert.deepEqual(result.candidates, []);
+    assert.deepEqual(result.failures?.map((failure) => failure.error), ["no magic", "no bake", "no bake"]);
   });
 
   test("a later crib match stops the ladder and becomes the winner", async () => {
@@ -338,6 +365,8 @@ describe("specialist ladder", { concurrency: 1 }, () => {
     }));
     assert.deepEqual(calls, ["magic"]);
     assert.deepEqual(result.candidates.map((candidate) => candidate.output), ["kept"]);
+    assert.equal(result.truncated, true);
+    assert.equal(result.remainingAttempts, 3);
   });
 
   test("unchanged text ranks below text that changed", async () => {
@@ -405,6 +434,14 @@ describe("specialist ladder", { concurrency: 1 }, () => {
     assert.deepEqual(result.recipe.map((step) => step.op), ["From Base64", "Magic"]);
     assert.equal(result.candidates.length, 1);
     assert.match(result.output, /"data": "test"/);
+  });
+
+  test("a crib hits whatever its case and whatever JSON escapes in it", { timeout: 180_000 }, async () => {
+    for (const [plain, crib] of [["the FLAG is here today", "flag"], ['{"user":"admin"}', '"user":"admin"'], ["line one\nline two of text", "one\nline"]]) {
+      const result = await specialist(Buffer.from(plain).toString("base64"), { crib });
+      assert.equal(result.hit, true, crib);
+      assert.equal(result.candidates.length, 1, crib);
+    }
   });
 
   test("Magic misses Base64 and the next decoder hits the crib", { timeout: 180_000 }, async () => {
