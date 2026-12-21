@@ -5,7 +5,7 @@ export const inputFields = {
   input: z.string().optional().describe("Data as text. Give this or inputPath."),
   inputEncoding: z.enum(["utf8", "base64", "hex"]).default("utf8").describe("How input is written. base64 and hex pass binary data."),
   inputPath: z.string().optional().describe("A file, or a folder to process every file in it."),
-  outputPath: z.string().optional().describe("Save the raw bytes here and return only a preview. A folder when inputPath is one."),
+  outputPath: z.string().optional().describe("Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."),
   overwrite: z.boolean().default(false).describe("Let outputPath replace existing files."),
 };
 

@@ -5,7 +5,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { shutdownWorkers } from "../src/execute.ts";
-import { runAcrossInput, type FolderOutput } from "../src/files.ts";
+import { runAcrossInput, safeName, type FolderOutput } from "../src/files.ts";
 import { resolvePath } from "../src/settings.ts";
 import { withEnv, withSession } from "./session.ts";
 
@@ -20,6 +20,25 @@ function folder(files: Record<string, string | Buffer>): { root: string; inputPa
     writeFileSync(file, content);
   }
   return { root, inputPath, outputPath: path.join(root, "out") };
+}
+
+/** A tar file, which is a 512-byte header and padded content per file. */
+function tar(files: Record<string, string | Buffer>): Buffer {
+  const blocks = Object.entries(files).flatMap(([name, content]) => {
+    const data = Buffer.from(content);
+    const header = Buffer.alloc(512);
+    header.write(name, 0);
+    header.write("0000644\0", 100);
+    header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124);
+    header.write("00000000000\0", 136);
+    header.write("        ", 148);
+    header.write("0", 156);
+    header.write("ustar\0", 257);
+    header.write("00", 263);
+    header.write(`${header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, "0")}\0 `, 148);
+    return [header, data, Buffer.alloc((512 - (data.length % 512)) % 512)];
+  });
+  return Buffer.concat(blocks);
 }
 
 describe("file input and output", { concurrency: 1 }, () => {
@@ -95,6 +114,74 @@ describe("file input and output", { concurrency: 1 }, () => {
     }));
   });
 
+  test("a reply stays within its limit, however many files there are", { timeout: 180_000 }, async () => {
+    const plain = "the quick brown fox jumps over the lazy dog. ".repeat(5);
+    const files = Object.fromEntries(Array.from({ length: 200 }, (_, index) => (
+      [`a-rather-long-file-name-${index}.txt`, Buffer.from(plain).toString("base64")]
+    )));
+    const { inputPath, outputPath } = folder(files);
+    await withEnv({ CYBERCHEF_MAX_OUTPUT_CHARS: "8000" }, () => withSession(async ({ call }) => {
+      const shown = await call("magic", { inputPath });
+      assert.ok(JSON.stringify(shown).length < 9_000, `${JSON.stringify(shown).length} characters`);
+      assert.equal(shown.files.length + shown.remainingFiles, 200);
+      assert.match(shown.note, /Set outputPath/);
+      const saved = await call("magic", { inputPath, outputPath });
+      assert.ok(JSON.stringify(saved).length < 9_000, `${JSON.stringify(saved).length} characters`);
+      assert.equal(saved.files.length + saved.unlistedFiles, 200);
+      assert.equal(readdirSync(outputPath).length, 200, "every file is saved, listed or not");
+      assert.equal(readFileSync(path.join(outputPath, "a-rather-long-file-name-199.txt"), "utf8"), plain);
+    }));
+  });
+
+  test("an archive's files come back by name, and are saved as files", { timeout: 180_000 }, async () => {
+    const archive = tar({ "notes/a.txt": "first", "b.bin": Buffer.from([0xff, 0x00, 0xfe]), "../../escape.txt": "outside" });
+    const { root, inputPath } = folder({ "x.tar": archive });
+    const source = path.join(inputPath, "x.tar");
+    await withSession(async ({ call, callError }) => {
+      const shown = await call("run_operation", { name: "Untar", inputPath: source });
+      assert.deepEqual(shown.files, [
+        { name: "notes/a.txt", output: "first", encoding: "utf8" },
+        { name: "b.bin", output: "/wD+", encoding: "base64" },
+        { name: "../../escape.txt", output: "outside", encoding: "utf8" },
+      ]);
+
+      const outputPath = path.join(root, "unpacked");
+      const saved = await call("run_operation", { name: "Untar", inputPath: source, outputPath });
+      assert.deepEqual(saved.files.map((file: { savedAs?: string }) => file.savedAs), [undefined, undefined, "_/_/escape.txt"]);
+      assert.equal(readFileSync(path.join(outputPath, "notes", "a.txt"), "utf8"), "first");
+      assert.deepEqual(readFileSync(path.join(outputPath, "b.bin")), Buffer.from([0xff, 0x00, 0xfe]));
+      assert.deepEqual(readdirSync(root).sort(), ["in", "unpacked"], "nothing lands outside the folder");
+      assert.match(await callError("run_operation", { name: "Untar", inputPath: source, outputPath }), /already exist/);
+
+      assert.match(await callError("bake", { inputPath: source, recipe: ["Untar", "MD5"] }), /gave 3 files \(notes\/a\.txt, b\.bin/);
+      const many = await call("run_operation", { name: "Untar", inputPath, outputPath: path.join(root, "all") });
+      assert.equal(many.files[0].savedFiles, 3);
+      assert.equal(readFileSync(path.join(root, "all", "x.tar", "notes", "a.txt"), "utf8"), "first");
+    });
+  });
+
+  test("an archive of one file gives that file", { timeout: 180_000 }, async () => {
+    const { root, inputPath } = folder({ "one.tar": tar({ "only.txt": "just this" }) });
+    const source = path.join(inputPath, "one.tar");
+    await withSession(async ({ call }) => {
+      assert.deepEqual(await call("run_operation", { name: "Untar", inputPath: source }), {
+        output: "just this", encoding: "utf8", type: "List<File>", fileName: "only.txt",
+      });
+      assert.equal((await call("bake", { inputPath: source, recipe: ["Untar", "To Upper case"] })).output, "JUST THIS");
+      mkdirSync(path.join(root, "there"));
+      await call("run_operation", { name: "Untar", inputPath: source, outputPath: path.join(root, "there") });
+      assert.equal(readFileSync(path.join(root, "there", "only.txt"), "utf8"), "just this");
+    });
+  });
+
+  test("a name from an archive cannot leave the output folder", () => {
+    assert.equal(safeName("../../x.txt"), "_/_/x.txt");
+    assert.equal(safeName("C:\\Windows\\x.dll"), "C_/Windows/x.dll");
+    assert.equal(safeName("/etc/passwd"), "etc/passwd");
+    assert.equal(safeName("a/NUL.txt"), "a/_NUL.txt");
+    assert.equal(safeName("//"), "unnamed");
+  });
+
   test("one failing file is reported and the rest of the folder still runs", { timeout: 180_000 }, async () => {
     const { inputPath, outputPath } = folder({ "a.gz": gzipSync("one"), "b.txt": "not gzip", "c.gz": gzipSync("two") });
     await withSession(async ({ call, callError }) => {
@@ -135,6 +222,12 @@ describe("file input and output", { concurrency: 1 }, () => {
         const baked = await call("run_operation", { name: "To Hex", inputPath, outputPath, overwrite: true });
         assert.deepEqual(baked.files.map((entry: { file: string }) => entry.file), ["a.txt"]);
       }
+      if (process.platform === "win32") {
+        const baked = await call("run_operation", { name: "To Hex", inputPath, outputPath: outputPath.toUpperCase(), overwrite: true });
+        assert.equal(baked.files.length, 1, "Windows paths ignore case");
+      }
+      const above = await call("run_operation", { name: "To Hex", inputPath: outputPath, outputPath: inputPath, overwrite: true });
+      assert.equal(above.files.length, 1, "an output folder around the input folder does not hide the input");
     });
   });
 
