@@ -36,6 +36,25 @@ function choiceList(value: unknown): string[] {
   return [...new Set(choices)];
 }
 
+type EditableChoice = { label: string; value: string };
+
+/**
+ * An editable option runs on its value. The name is only the label the web app
+ * shows, so passing it breaks the operation. The web app also unescapes \n and
+ * \r before the operation runs, and the Node API does not.
+ */
+function editableChoices(value: unknown): EditableChoice[] {
+  if (!Array.isArray(value)) return [];
+  const choices: EditableChoice[] = [];
+  for (const item of value) {
+    const record = typeof item === "string" ? { name: item, value: item } : item as { name?: unknown; value?: unknown } | null;
+    if (typeof record?.value !== "string") continue;
+    const actual = record.value.replace(/\\r/g, "\r").replace(/\\n/g, "\n");
+    choices.push({ label: typeof record.name === "string" ? record.name : record.value, value: actual });
+  }
+  return choices;
+}
+
 function defaultChoice(arg: ChefArg): string | undefined {
   const choices = choiceList(arg.value);
   if (choices.length === 0) return undefined;
@@ -69,7 +88,9 @@ export function chefArgToZod(arg: ChefArg): ZodTypeAny {
       }
       case "number": {
         const schema = z.number().describe(hint(arg));
-        return typeof arg.value === "number" ? schema.default(arg.value) : schema;
+        // Generate Lorem Ipsum stores its default as the string "3".
+        const preset = typeof arg.value === "string" ? Number.parseFloat(arg.value) : arg.value;
+        return typeof preset === "number" && Number.isFinite(preset) ? schema.default(preset) : schema;
       }
       case "boolean":
         return z.boolean().default(Boolean(arg.value)).describe(hint(arg));
@@ -78,12 +99,17 @@ export function chefArgToZod(arg: ChefArg): ZodTypeAny {
         if (choices.length === 0) return unknownField({ ...arg, type: "option" });
         const selected = defaultChoice(arg);
         const schema = z.enum(choices as [string, ...string[]]).describe(hint(arg));
-        return selected && choices.includes(selected) ? schema.default(selected) : schema;
+        return selected !== undefined ? schema.default(selected) : schema;
       }
-      case "editableOption": {
-        const suggestions = choiceList(arg.value);
-        const selected = defaultChoice(arg) ?? (typeof arg.value === "string" ? arg.value : "");
-        const listed = suggestions.length > 0 ? ` Suggestions: ${suggestions.join(", ")}.` : "";
+      case "editableOption":
+      case "editableOptionShort": {
+        const suggestions = editableChoices(arg.value);
+        const preset = suggestions[arg.defaultIndex ?? 0] ?? suggestions[0];
+        const selected = preset?.value ?? (typeof arg.value === "string" ? arg.value : "");
+        const shown = suggestions.map(({ label, value }) => (
+          label === value ? JSON.stringify(value) : `${JSON.stringify(value)} (${label})`
+        ));
+        const listed = shown.length > 0 ? ` Suggestions: ${shown.join(", ")}.` : "";
         return z.string().default(selected).describe(`${hint(arg)}.${listed} Default: ${JSON.stringify(selected)}`);
       }
       case "toggleString": {
@@ -121,6 +147,8 @@ export function operationInputShape(args: unknown): ZodRawShape {
     if (!entry || typeof entry !== "object") continue;
     const arg = entry as ChefArg;
     if (typeof arg.name !== "string" || arg.name.length === 0) continue;
+    // A label is a heading in the web app's form, not an argument.
+    if (arg.type === "label") continue;
     let key = arg.name;
     let suffix = 2;
     while (used.has(key)) {

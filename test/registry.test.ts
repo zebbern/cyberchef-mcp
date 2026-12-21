@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { findCategory, toolNameFor } from "../src/catalog.ts";
+import { z } from "zod";
+import { describeOperation, findCategory, searchOperations, toolNameFor } from "../src/catalog.ts";
 import { shutdownWorkers } from "../src/execute.ts";
 import { ALWAYS_ON_TOOLS } from "../src/registry.ts";
+import { operationInputShape, type ChefArg } from "../src/schema.ts";
 import { createChefServer } from "../src/server.ts";
 
 after(async () => {
@@ -91,6 +93,55 @@ describe("registry", { concurrency: 1 }, () => {
       assert.equal(run.output, "AB");
     } finally {
       await session.close();
+    }
+  });
+
+  test("a mounted tool works on its default arguments", { timeout: 180_000 }, async () => {
+    const session = await connect();
+    try {
+      await callJson(session.client, "enable_operations", { names: ["To Base64", "From Base64", "To Base32", "Split"] });
+      const run = async (name: string, args: Record<string, unknown>) => (
+        await callJson(session.client, name, args) as { output: string }
+      ).output;
+      assert.equal(await run("cc_to_base64", { input: "hello world" }), "aGVsbG8gd29ybGQ=");
+      assert.equal(await run("cc_from_base64", { input: "aGVsbG8gd29ybGQ=" }), "hello world");
+      assert.equal(await run("cc_to_base32", { input: "hello world" }), "NBSWY3DPEB3W64TMMQ======");
+      assert.equal(await run("cc_split", { input: "a,b" }), "a\nb");
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("mounted defaults give the same result as run_operation for every editable option", { timeout: 180_000 }, async () => {
+    // Split is left out: the Node API itself mishandles its default delimiter.
+    const names: string[] = [];
+    for (const { name, category, available } of searchOperations()) {
+      if (!available || category === "Networking" || name === "Split" || names.includes(name)) continue;
+      const { args } = await describeOperation(name);
+      if ((args as ChefArg[]).some((arg) => arg.type?.startsWith("editableOption"))) names.push(name);
+    }
+    assert.ok(names.includes("Enigma") && names.includes("From Base85"), names.join(", "));
+    const session = await connect();
+    try {
+      await callJson(session.client, "enable_operations", { names });
+      for (const name of names) {
+        const input = "aGVsbG8gd29ybGQ=";
+        const mounted = await session.client.callTool({ name: toolNameFor(name), arguments: { input } });
+        const direct = await session.client.callTool({ name: "run_operation", arguments: { name, input } });
+        // Rison Decode has no default in the Node API, so only the mounted tool can run without arguments.
+        if (name === "Rison Decode") assert.notEqual(mounted.isError, true);
+        else assert.deepEqual(mounted.content, direct.content, name);
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("no mounted tool requires an argument that CyberChef has a default for", { timeout: 180_000 }, async () => {
+    for (const { name } of searchOperations()) {
+      const { args } = await describeOperation(name);
+      const parsed = z.object(operationInputShape(args)).safeParse({ input: "x" });
+      assert.ok(parsed.success, `${name}: ${parsed.error?.message}`);
     }
   });
 });
