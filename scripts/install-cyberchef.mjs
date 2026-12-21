@@ -1,7 +1,7 @@
 /**
  * Fetch CyberChef 11.5.0 without running its postinstall.
  * That script calls grunt and fails when CyberChef is installed as a dependency.
- * repair-cyberchef.mjs applies the two patches the Node API needs.
+ * repair-cyberchef.mjs applies the patches the Node API needs.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

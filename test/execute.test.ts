@@ -39,6 +39,14 @@ describe("execute", { concurrency: 1 }, () => {
     assert.equal(bytes[1], 0x8b);
   });
 
+  test("Argon2 loads and matches the CyberChef test vector", { timeout: 180_000 }, async () => {
+    const encoded = "$argon2i$v=19$m=4096,t=3,p=1$c29tZXNhbHQ$s43my9eBljQADuF/LWCG8vGqwAJzOorKQ0Yog8jFvbw";
+    const hashed = await runOperation("Argon2", "argon2password", "utf8", { Salt: { option: "UTF8", string: "somesalt" } });
+    assert.equal(hashed.output, encoded);
+    const compared = await runOperation("Argon2 compare", "argon2password", "utf8", [encoded]);
+    assert.equal(compared.output, "Match: argon2password");
+  });
+
   test("magic returns a utf-8 result", { timeout: 180_000 }, async () => {
     const result = await magic("aGk=", { depth: 1, intensive: false, languageSupport: false, crib: "" });
     assert.equal(result.encoding, "utf8");

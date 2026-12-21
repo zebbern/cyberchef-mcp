@@ -1,7 +1,8 @@
 /**
  * CyberChef 11.5.0's postinstall calls grunt, which is not installed when the
- * package is consumed as a dependency. These two patches are the postinstall
- * steps that the Node API actually needs, applied idempotently.
+ * package is consumed as a dependency. The crypto-api and snackbarjs patches are
+ * the postinstall steps that the Node API actually needs. The argon2-browser
+ * patch lets the Argon2 operations load. All are applied idempotently.
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -66,6 +67,23 @@ function patchSnackbar(dir) {
   return true;
 }
 
+/**
+ * The Argon2 loader passes a file path to fetch() whenever fetch exists. Node's
+ * fetch refuses file paths, so skip it there and let the loader read the file.
+ */
+function patchArgon2(dir) {
+  const filePath = path.join(dir, "dist", "argon2.js");
+  const guard = '&&typeof fetch==="function"){return fetch(wasmBinaryFile';
+  const patched = `&&!ENVIRONMENT_IS_NODE${guard}`;
+  const content = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+  if (content.includes(patched)) return;
+  if (!content.includes(guard)) {
+    console.error(`repair-cyberchef: ${filePath} has an unexpected loader. The Argon2 operations will not run.`);
+    return;
+  }
+  writeFileSync(filePath, content.replace(guard, patched));
+}
+
 const cryptoDirs = packageDirs("crypto-api");
 if (cryptoDirs.length === 0) {
   console.error("repair-cyberchef: crypto-api was not found. Run npm install --ignore-scripts first.");
@@ -74,4 +92,5 @@ if (cryptoDirs.length === 0) {
 let patched = 0;
 for (const dir of cryptoDirs) patched += patchCryptoApi(dir);
 for (const dir of packageDirs("snackbarjs")) patchSnackbar(dir);
+for (const dir of packageDirs("argon2-browser")) patchArgon2(dir);
 console.error(`repair-cyberchef: crypto-api packages ${cryptoDirs.length}, files updated ${patched}`);
