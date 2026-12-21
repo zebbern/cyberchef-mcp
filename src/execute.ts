@@ -1,47 +1,39 @@
 import { Worker } from "node:worker_threads";
-import { ChefInputError, ChefTimeoutError } from "./errors.ts";
-import { assertRunnable } from "./catalog.ts";
-import {
-  isInputEncoding,
-  type EncodedOutput,
-  type InputEncoding,
-  type RecipeStep,
-  type WorkerControl,
-  type WorkerJob,
-  type WorkerResponse,
+import { resolveRecipe } from "./catalog.ts";
+import { ChefCancelledError, ChefOperationError, ChefTimeoutError, ChefWorkerError, errorMessage } from "./errors.ts";
+import type {
+  EncodedOutput,
+  InputEncoding,
+  JobRequest,
+  RecipeStep,
+  WorkerControl,
+  WorkerJob,
+  WorkerResponse,
 } from "./protocol.ts";
+import { positiveEnv } from "./settings.ts";
 
 const LOAD_TIMEOUT_MS = 180_000;
 
-type Pending = {
-  id: number;
-  timeoutMs: number;
-  timer?: ReturnType<typeof setTimeout>;
-  settled: boolean;
-  resolve: (value: EncodedOutput) => void;
-  reject: (error: Error) => void;
+export type JobOptions = {
+  timeoutMs?: number;
+  signal?: AbortSignal;
 };
 
-type Queued = {
+type Job = {
+  request: JobRequest;
   timeoutMs: number;
-  pending: Pending;
-  create: (id: number) => WorkerJob;
+  /** Why the worker is being stopped, so its exit can be reported as that. */
+  stopReason?: Error;
+  settle: (outcome: EncodedOutput | Error) => void;
 };
 
 let worker: Worker | null = null;
 let ready = false;
-let pending: Pending | null = null;
-let queue: Queued[] = [];
+let running: { id: number; job: Job } | null = null;
+let queue: Job[] = [];
 let seq = 0;
 let loadTimer: ReturnType<typeof setTimeout> | null = null;
 let lastExit: { threadId: number; code: number } | null = null;
-
-function positiveEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === "") return fallback;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
-}
 
 export function bakeTimeoutMs(): number {
   return positiveEnv("CYBERCHEF_TIMEOUT_MS", 30_000);
@@ -59,72 +51,52 @@ export function lastWorkerExit(): { threadId: number; code: number } | null {
   return lastExit;
 }
 
-function settleResolve(job: Pending, value: EncodedOutput) {
-  if (job.settled) return;
-  job.settled = true;
-  if (job.timer) clearTimeout(job.timer);
-  job.resolve(value);
+function takeRunning(): Job | undefined {
+  const job = running?.job;
+  running = null;
+  return job;
 }
 
-function settleReject(job: Pending, error: Error) {
-  if (job.settled) return;
-  job.settled = true;
-  if (job.timer) clearTimeout(job.timer);
-  job.reject(error);
-}
-
-function failQueued(error: Error) {
-  const jobs = queue.splice(0);
-  for (const job of jobs) settleReject(job.pending, error);
-  if (pending) {
-    const current = pending;
-    pending = null;
-    settleReject(current, error);
-  }
+function failAll(error: Error) {
+  const jobs = queue;
+  queue = [];
+  const current = takeRunning();
+  for (const job of current ? [current, ...jobs] : jobs) job.settle(error);
 }
 
 function clearLoadTimer() {
-  if (loadTimer) {
-    clearTimeout(loadTimer);
-    loadTimer = null;
-  }
+  if (loadTimer) clearTimeout(loadTimer);
+  loadTimer = null;
 }
 
 function onMessage(message: WorkerResponse | WorkerControl) {
-  if (message && typeof message === "object" && "type" in message && message.type === "ready") {
+  if ("type" in message) {
     clearLoadTimer();
-    if ("error" in message && message.error) {
-      ready = false;
-      failQueued(new Error(message.error));
-      worker?.terminate();
+    if ("error" in message) {
+      failAll(new ChefWorkerError(`CyberChef did not load: ${message.error}`));
+      void worker?.terminate();
       return;
     }
     ready = true;
     kick();
     return;
   }
-  if (!message || typeof message !== "object" || !("id" in message) || !pending || message.id !== pending.id) return;
-  const current = pending;
-  pending = null;
-  if (message.ok) settleResolve(current, message.result);
-  else {
-    const error = new Error(message.message);
-    error.name = message.errorName ?? "Error";
-    settleReject(current, error);
-  }
+  if (message.id !== running?.id) return;
+  const job = takeRunning();
+  job?.settle(message.ok ? message.result : new ChefOperationError(message.message, message.failure));
   kick();
 }
 
 function onExit(exited: Worker, threadId: number, code: number) {
   lastExit = { threadId, code };
-  clearLoadTimer();
-  if (worker === exited) worker = null;
+  // A replacement may already be running, and this exit is not about its job.
+  if (worker !== null && worker !== exited) return;
+  worker = null;
   ready = false;
-  if (pending && !pending.settled) {
-    const current = pending;
-    pending = null;
-    settleReject(current, new ChefTimeoutError(current.timeoutMs));
-  }
+  clearLoadTimer();
+  const job = takeRunning();
+  job?.settle(job.stopReason
+    ?? new ChefWorkerError(`CyberChef worker exited with code ${code} before the operation finished.`));
   kick();
 }
 
@@ -132,61 +104,87 @@ function spawn() {
   const workerFile = import.meta.url.endsWith(".js") ? "./worker.js" : "./worker.ts";
   const created = new Worker(new URL(workerFile, import.meta.url));
   const threadId = created.threadId;
-  created.unref();
   worker = created;
   ready = false;
   created.on("message", onMessage);
   created.on("error", (error) => {
-    failQueued(error instanceof Error ? error : new Error(String(error)));
     ready = false;
-    if (worker === created) worker = null;
-    created.terminate();
+    failAll(new ChefWorkerError(`CyberChef worker failed: ${errorMessage(error)}`, { cause: error }));
+    void created.terminate();
   });
   created.on("exit", (code) => onExit(created, threadId, code));
+  // Adding a message listener refs the worker again, so unref comes last. Without
+  // it an idle worker keeps the server running after its client disconnects.
+  created.unref();
   loadTimer = setTimeout(() => {
-    failQueued(new Error("CyberChef worker did not finish loading."));
-    created.terminate();
+    failAll(new ChefWorkerError("CyberChef worker did not finish loading."));
+    void created.terminate();
   }, LOAD_TIMEOUT_MS);
 }
 
-function kick() {
-  if (pending || queue.length === 0) return;
-  if (!worker) spawn();
-  if (!ready || !worker) return;
-  const job = queue.shift();
-  if (!job || !worker) return;
-  const id = ++seq;
-  job.pending.id = id;
-  pending = job.pending;
-  job.pending.timer = setTimeout(() => {
-    if (!pending || pending.id !== id || pending.settled) return;
-    if (!worker) {
-      const current = pending;
-      pending = null;
-      settleReject(current, new ChefTimeoutError(current.timeoutMs));
-      return;
-    }
-    // Exit handler rejects the job after recording the terminated thread.
-    worker.terminate();
-  }, job.timeoutMs);
-  worker.postMessage(job.create(id));
+function stopRunning(job: Job, reason: Error) {
+  // The exit handler settles the job, after the thread is really gone. A job that
+  // finishes in the meantime must not hand this worker the next one.
+  job.stopReason ??= reason;
+  ready = false;
+  void worker?.terminate();
 }
 
-function enqueue(timeoutMs: number, create: (id: number) => WorkerJob): Promise<EncodedOutput> {
+function kick() {
+  if (running || queue.length === 0) return;
+  if (!worker) spawn();
+  if (!ready || !worker) return;
+  const job = queue.shift()!;
+  running = { id: ++seq, job };
+  const timer = setTimeout(() => stopRunning(job, new ChefTimeoutError(job.timeoutMs)), job.timeoutMs);
+  const settle = job.settle;
+  job.settle = (outcome) => {
+    clearTimeout(timer);
+    settle(outcome);
+  };
+  worker.postMessage({ ...job.request, id: running.id } satisfies WorkerJob);
+}
+
+function enqueue(request: JobRequest, timeoutMs: number, signal?: AbortSignal): Promise<EncodedOutput> {
   return new Promise((resolve, reject) => {
-    queue.push({
+    if (signal?.aborted) {
+      reject(new ChefCancelledError());
+      return;
+    }
+    const cancel = () => {
+      if (running?.job === job) {
+        stopRunning(job, new ChefCancelledError());
+        return;
+      }
+      queue = queue.filter((queued) => queued !== job);
+      job.settle(new ChefCancelledError());
+    };
+    const job: Job = {
+      request,
       timeoutMs,
-      create,
-      pending: { id: 0, timeoutMs, settled: false, resolve, reject },
-    });
+      settle: (outcome) => {
+        signal?.removeEventListener("abort", cancel);
+        if (outcome instanceof Error) reject(outcome);
+        else resolve(outcome);
+      },
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    queue.push(job);
     kick();
   });
 }
 
-export function normaliseEncoding(value: unknown): InputEncoding {
-  if (value === undefined) return "utf8";
-  if (isInputEncoding(value)) return value;
-  throw new ChefInputError('inputEncoding must be "utf8", "base64", or "hex".');
+export async function bake(
+  input: string,
+  recipe: RecipeStep[],
+  inputEncoding: InputEncoding = "utf8",
+  options: JobOptions = {},
+): Promise<EncodedOutput> {
+  return enqueue(
+    { kind: "bake", input, inputEncoding, recipe: resolveRecipe(recipe) },
+    options.timeoutMs ?? bakeTimeoutMs(),
+    options.signal,
+  );
 }
 
 export async function runOperation(
@@ -194,76 +192,37 @@ export async function runOperation(
   input: string,
   inputEncoding: InputEncoding = "utf8",
   args?: unknown,
-  options?: { timeoutMs?: number },
+  options: JobOptions = {},
 ): Promise<EncodedOutput> {
-  const operation = assertRunnable(name);
-  return enqueue(options?.timeoutMs ?? bakeTimeoutMs(), (id) => ({
-    id,
-    kind: "bake",
-    input,
-    inputEncoding,
-    recipe: [{ op: operation.name, args }],
-  }));
+  return bake(input, [{ op: name, args }], inputEncoding, options);
 }
 
-export async function bake(
-  input: string,
-  recipe: RecipeStep[],
-  inputEncoding: InputEncoding = "utf8",
-  options?: { timeoutMs?: number },
-): Promise<EncodedOutput> {
-  if (!Array.isArray(recipe)) {
-    throw new ChefInputError("Recipe must be a list of { op, args } steps.");
-  }
-  const resolved = recipe.map((step) => {
-    if (!step || typeof step.op !== "string") {
-      throw new ChefInputError("Each recipe step needs an operation name.");
-    }
-    const operation = assertRunnable(step.op);
-    return { op: operation.name, args: step.args };
-  });
-  return enqueue(options?.timeoutMs ?? bakeTimeoutMs(), (id) => ({
-    id,
-    kind: "bake",
-    input,
-    inputEncoding,
-    recipe: resolved,
-  }));
-}
+export type MagicSettings = {
+  depth: number;
+  intensive: boolean;
+  languageSupport: boolean;
+  crib: string;
+};
 
-export async function magic(
+/** CyberChef's own Magic report, as JSON text. */
+export async function magicReport(
   input: string,
-  options?: {
-    inputEncoding?: InputEncoding;
-    depth?: number;
-    intensive?: boolean;
-    languageSupport?: boolean;
-    crib?: string;
-    timeoutMs?: number;
-  },
+  inputEncoding: InputEncoding,
+  settings: MagicSettings,
+  options: JobOptions = {},
 ): Promise<EncodedOutput> {
-  return enqueue(options?.timeoutMs ?? magicTimeoutMs(), (id) => ({
-    id,
-    kind: "magic",
-    input,
-    inputEncoding: options?.inputEncoding ?? "utf8",
-    depth: options?.depth ?? 3,
-    intensive: options?.intensive ?? false,
-    languageSupport: options?.languageSupport ?? false,
-    crib: options?.crib ?? "",
-  }));
+  return enqueue(
+    { kind: "magic", input, inputEncoding, ...settings },
+    options.timeoutMs ?? magicTimeoutMs(),
+    options.signal,
+  );
 }
 
 export async function shutdownWorkers(): Promise<void> {
-  queue = [];
   const current = worker;
   worker = null;
   ready = false;
   clearLoadTimer();
-  if (pending) {
-    const job = pending;
-    pending = null;
-    settleReject(job, new Error("CyberChef worker was shut down."));
-  }
+  failAll(new ChefWorkerError("CyberChef worker was shut down."));
   if (current) await current.terminate();
 }

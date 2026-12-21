@@ -1,7 +1,7 @@
 {
   "name": "@zebbern/cyberchef",
-  "version": "1.0.0",
-  "description": "MCP server for CyberChef. Search, bake, and Magic over stdio.",
+  "version": "1.1.0",
+  "description": "MCP server for CyberChef. Decode, encode, encrypt, hash, and parse data over stdio.",
   "type": "module",
   "license": "Apache-2.0",
   "keywords": [
@@ -32,6 +32,7 @@
     "dist",
     "docs",
     "scripts",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE"
   ],
@@ -40,10 +41,13 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "docs": "node scripts/export-docs.mjs",
     "prepublishOnly": "npm run build",
     "postinstall": "node scripts/install-cyberchef.mjs && node scripts/repair-cyberchef.mjs",
     "setup": "npm install --no-fund --no-audit",
     "repair-cyberchef": "node scripts/repair-cyberchef.mjs",
+    "update-cyberchef": "node scripts/update-cyberchef.mjs",
     "start": "node scripts/repair-cyberchef.mjs && node src/index.ts",
     "test": "node scripts/repair-cyberchef.mjs && node --test --test-concurrency=1 \"test/*.test.ts\""
   },

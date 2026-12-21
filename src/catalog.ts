@@ -1,13 +1,30 @@
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describeArgs, inputFormatIndex, resolveArgs, returnsBytes, type ArgDescription, type ChefArg } from "./arguments.ts";
 import { ChefInputError } from "./errors.ts";
+import type { RecipeStep, ResolvedStep } from "./protocol.ts";
+import { buildIndex, rank } from "./search.ts";
+import { networkAllowed } from "./settings.ts";
+import { plainText } from "./text.ts";
 
-const NODE_API_EXCLUSION =
-  "Excluded from the CyberChef Node API (ExcludedOperationError).";
+const NODE_API_EXCLUSION = "CyberChef cannot run it outside the web app.";
+const NETWORK_DISABLED = "It uses the network, which CYBERCHEF_ALLOW_NETWORK turns off.";
 
-const NETWORK_DISABLED =
-  "Networking operations are disabled because CYBERCHEF_ALLOW_NETWORK=false.";
+/** The only operations that open a connection. The rest of Networking parses text. */
+const NETWORK_OPERATIONS = new Set(["HTTP request", "DNS over HTTPS"]);
+
+const FLOW_CONTROL = "It controls the web app's recipe, and here each step runs on its own.";
+
+/** Not on CyberChef's exclusion list, but they cannot run here either. */
+const UNAVAILABLE: Record<string, string> = {
+  "Optical Character Recognition": NODE_API_EXCLUSION,
+  Magic: "Use the magic tool. It returns the decoded data and the recipe.",
+  Register: `${FLOW_CONTROL} Put the value into the later step's arguments yourself.`,
+  Subsection: `${FLOW_CONTROL} Extract the part first, for example with Regular expression, and run the rest on that.`,
+  Return: `${FLOW_CONTROL} Leave out the steps after it.`,
+};
 
 /** Class-name list shipped with CyberChef. Used only if that file cannot be read. */
 const FALLBACK_EXCLUSIONS = [
@@ -23,11 +40,23 @@ const FALLBACK_EXCLUSIONS = [
   "SyntaxHighlighter",
 ];
 
+export type Operation = {
+  name: string;
+  category: string;
+  description: string;
+  inputType: string;
+  outputType: string;
+  args: ChefArg[];
+};
+
+type Availability = { available: boolean; unavailableReason?: string };
+
 export type OperationHit = {
   name: string;
   category: string;
   description: string;
-  available: boolean;
+  args?: string[];
+  available?: false;
   unavailableReason?: string;
 };
 
@@ -36,37 +65,45 @@ export type CategorySummary = {
   operationCount: number;
 };
 
-type OperationRecord = {
+type Category = {
   name: string;
-  category: string;
-};
-
-type CategoryRecord = {
-  name: string;
-  operations: OperationRecord[];
+  operations: Operation[];
 };
 
 type Catalog = {
-  filePath: string;
-  categories: CategoryRecord[];
-  operations: OperationRecord[];
+  categories: Category[];
+  /** One entry per operation, although CyberChef lists some in several categories. */
+  operations: Operation[];
   excluded: Set<string>;
   toolNames: Map<string, string>;
+  index: ReturnType<typeof buildIndex>;
 };
 
-let catalog: Catalog | null = null;
-let descriptions: Map<string, string> | null = null;
+type OperationConfig = Record<string, {
+  description?: string;
+  inputType?: string;
+  outputType?: string;
+  args?: ChefArg[];
+}>;
 
-export function sanitiseName(value: string): string {
+let catalog: Catalog | null = null;
+
+function sanitiseName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-export function networkAllowed(): boolean {
-  return process.env.CYBERCHEF_ALLOW_NETWORK?.toLowerCase() !== "false";
+function cyberchefEntry(): string {
+  try {
+    return createRequire(import.meta.url).resolve("cyberchef");
+  } catch (error) {
+    // pnpm, bun and --ignore-scripts skip the script that downloads it.
+    const packageRoot = fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/, "");
+    throw new Error(`CyberChef is not installed, because this package's install script did not run. Run: npm run postinstall --prefix "${packageRoot}"`, { cause: error });
+  }
 }
 
-export function cyberchefRoot(): string {
-  const entry = createRequire(import.meta.url).resolve("cyberchef");
+function cyberchefRoot(): string {
+  const entry = cyberchefEntry();
   let dir = path.dirname(entry);
   while (true) {
     const pkgPath = path.join(dir, "package.json");
@@ -82,8 +119,22 @@ export function cyberchefRoot(): string {
   }
 }
 
+function configPath(file: string): string {
+  return path.join(cyberchefRoot(), "src", "core", "config", file);
+}
+
 export function categoriesFilePath(): string {
-  return path.join(cyberchefRoot(), "src", "core", "config", "Categories.json");
+  return configPath("Categories.json");
+}
+
+function readJson(filePath: string): unknown {
+  if (!existsSync(filePath)) throw new Error(`CyberChef file not found: ${filePath}`);
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`CyberChef file could not be parsed: ${filePath} (${message})`);
+  }
 }
 
 function operationName(entry: unknown): string | undefined {
@@ -96,17 +147,7 @@ function operationName(entry: unknown): string | undefined {
 }
 
 export function readCategories(filePath: string): { name: string; operations: string[] }[] {
-  if (!existsSync(filePath)) {
-    throw new Error(`CyberChef categories file not found: ${filePath}`);
-  }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(filePath, "utf8"));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`CyberChef categories file could not be parsed: ${filePath} (${message})`);
-  }
-
+  const raw = readJson(filePath);
   const parsed: { name: string; operations: string[] }[] = [];
   const push = (name: string, ops: unknown) => {
     const operations = Array.isArray(ops)
@@ -131,8 +172,8 @@ export function readCategories(filePath: string): { name: string; operations: st
   return parsed;
 }
 
-function loadExclusions(root: string): Set<string> {
-  const filePath = path.join(root, "src", "node", "config", "excludedOperations.mjs");
+function loadExclusions(): Set<string> {
+  const filePath = path.join(cyberchefRoot(), "src", "node", "config", "excludedOperations.mjs");
   let names = FALLBACK_EXCLUSIONS;
   if (existsSync(filePath)) {
     const source = readFileSync(filePath, "utf8");
@@ -154,234 +195,174 @@ function slug(name: string): string {
 
 export function loadCatalog(): Catalog {
   if (catalog) return catalog;
-  const filePath = categoriesFilePath();
-  const categories = readCategories(filePath).map((category) => ({
+  const config = readJson(configPath("OperationConfig.json")) as OperationConfig;
+  const byName = new Map<string, Operation>();
+  const categories = readCategories(categoriesFilePath()).map((category) => ({
     name: category.name,
-    operations: category.operations.map((name) => ({ name, category: category.name })),
+    operations: category.operations.map((name) => {
+      const known = byName.get(name);
+      if (known) return known;
+      const record = config[name];
+      const operation: Operation = {
+        name,
+        category: category.name,
+        description: record?.description ?? "",
+        inputType: record?.inputType ?? "",
+        outputType: record?.outputType ?? "",
+        args: record?.args ?? [],
+      };
+      byName.set(name, operation);
+      return operation;
+    }),
   }));
-  const operations = categories.flatMap((category) => category.operations);
+  const operations = [...byName.values()];
   const toolNames = new Map<string, string>();
   const used = new Set<string>();
   for (const operation of operations) {
-    if (toolNames.has(operation.name)) continue;
-    let toolName = slug(operation.name);
-    let suffix = 2;
-    while (used.has(toolName)) {
-      toolName = `${slug(operation.name)}_${suffix}`;
-      suffix += 1;
-    }
+    const base = slug(operation.name);
+    let toolName = base;
+    for (let suffix = 2; used.has(toolName); suffix += 1) toolName = `${base}_${suffix}`;
     used.add(toolName);
     toolNames.set(operation.name, toolName);
   }
-  catalog = {
-    filePath,
-    categories,
-    operations,
-    excluded: loadExclusions(cyberchefRoot()),
-    toolNames,
-  };
+  catalog = { categories, operations, excluded: loadExclusions(), toolNames, index: buildIndex(operations) };
   return catalog;
 }
 
-export function toolNameFor(operationName: string): string {
-  const operation = findOperation(operationName);
-  if (!operation) {
-    throw new ChefInputError(`Unknown operation "${operationName}". Use search_operations to find a name.`);
-  }
-  const toolName = loadCatalog().toolNames.get(operation.name);
-  if (!toolName) {
-    throw new ChefInputError(`No tool name for operation "${operation.name}".`);
-  }
-  return toolName;
+export function toolNameFor(name: string): string {
+  return loadCatalog().toolNames.get(requireOperation(name).name)!;
 }
 
-function shorten(value: string | undefined): string {
-  if (!value) return "";
-  const text = value
-    .replace(/<br\s*\/?>/gi, " ")
-    .replace(/<\/(p|li|div|h\d)>/gi, " ")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, " ")
-    .trim();
-  return text.length > 240 ? `${text.slice(0, 237)}...` : text;
-}
-
-function descriptionFor(name: string): string {
-  if (!descriptions) {
-    descriptions = new Map();
-    const filePath = path.join(cyberchefRoot(), "src", "core", "config", "OperationConfig.json");
-    if (existsSync(filePath)) {
-      const config = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, { description?: string }>;
-      for (const [operationName, value] of Object.entries(config)) {
-        descriptions.set(operationName, shorten(value?.description));
-      }
-    }
-  }
-  return descriptions.get(name) ?? "";
-}
-
-export function isNetworkingCategory(name: string): boolean {
-  return name.toLowerCase() === "networking";
-}
-
-export function availabilityFor(operation: OperationRecord): { available: boolean; unavailableReason?: string } {
+export function availabilityFor(operation: Operation): Availability {
+  const unavailableReason = UNAVAILABLE[operation.name];
+  if (unavailableReason) return { available: false, unavailableReason };
   if (loadCatalog().excluded.has(sanitiseName(operation.name))) {
     return { available: false, unavailableReason: NODE_API_EXCLUSION };
   }
-  if (isNetworkingCategory(operation.category) && !networkAllowed()) {
+  if (NETWORK_OPERATIONS.has(operation.name) && !networkAllowed()) {
     return { available: false, unavailableReason: NETWORK_DISABLED };
   }
   return { available: true };
 }
 
-function toHit(operation: OperationRecord): OperationHit {
-  const availability = availabilityFor(operation);
-  return {
-    name: operation.name,
-    category: operation.category,
-    description: descriptionFor(operation.name),
-    available: availability.available,
-    ...(availability.unavailableReason ? { unavailableReason: availability.unavailableReason } : {}),
-  };
+export function usesNetwork(operation: Operation): boolean {
+  return NETWORK_OPERATIONS.has(operation.name);
 }
 
 export function listCategories(name?: string): CategorySummary[] {
-  const summaries = loadCatalog().categories.map((category) => ({
-    name: category.name,
-    operationCount: category.operations.length,
-  }));
-  if (!name?.trim()) return summaries;
-  const needle = name.trim().toLowerCase();
-  return summaries.filter((category) => category.name.toLowerCase() === needle);
+  const { categories } = loadCatalog();
+  const chosen = name?.trim() ? [requireCategory(name)] : categories;
+  return chosen.map((category) => ({ name: category.name, operationCount: category.operations.length }));
 }
 
-export function findCategory(name: string): CategoryRecord | undefined {
-  const needle = name.trim().toLowerCase();
-  return loadCatalog().categories.find((category) => category.name.toLowerCase() === needle);
-}
-
-export function findOperation(name: string): OperationRecord | undefined {
-  const needle = name.trim().toLowerCase();
-  const sanitised = sanitiseName(name);
-  const operations = loadCatalog().operations;
-  return (
-    operations.find((operation) => operation.name.toLowerCase() === needle) ??
-    operations.find((operation) => sanitiseName(operation.name) === sanitised)
-  );
-}
-
-export function requireOperation(name: string): OperationRecord {
-  const operation = findOperation(name);
-  if (!operation) {
-    throw new ChefInputError(`Unknown operation "${name}". Use search_operations to find a name.`);
-  }
-  return operation;
-}
-
-export function requireCategory(name: string): CategoryRecord {
-  const category = findCategory(name);
+export function requireCategory(name: string): Category {
+  const { categories } = loadCatalog();
+  const category = categories.find((candidate) => candidate.name.toLowerCase() === name.trim().toLowerCase())
+    ?? categories.find((candidate) => sanitiseName(candidate.name) === sanitiseName(name));
   if (!category) {
-    throw new ChefInputError(`Unknown category "${name}". Use list_categories.`);
+    throw new ChefInputError(`Unknown category "${name}". Categories: ${categories.map((entry) => entry.name).join(", ")}.`);
   }
   return category;
 }
 
-export function assertRunnable(name: string): OperationRecord {
+function findOperation(name: string): Operation | undefined {
+  const { operations } = loadCatalog();
+  const needle = name.trim().toLowerCase();
+  const sanitised = sanitiseName(name);
+  return operations.find((operation) => operation.name.toLowerCase() === needle)
+    ?? operations.find((operation) => sanitised !== "" && sanitiseName(operation.name) === sanitised);
+}
+
+export function requireOperation(name: string): Operation {
+  const operation = findOperation(name);
+  if (operation) return operation;
+  const similar = rank(loadCatalog().index, name).slice(0, 5);
+  throw new ChefInputError(similar.length > 0
+    ? `Unknown operation "${name}". Did you mean: ${similar.join(", ")}?`
+    : `Unknown operation "${name}". Use search_operations to find a name.`);
+}
+
+function requireRunnable(name: string): Operation {
   const operation = requireOperation(name);
-  const availability = availabilityFor(operation);
-  if (!availability.available) {
-    throw new ChefInputError(
-      `${operation.name} is not available. ${availability.unavailableReason ?? "The Node API cannot run this operation."}`,
-    );
-  }
+  const { available, unavailableReason } = availabilityFor(operation);
+  if (!available) throw new ChefInputError(`${operation.name} is not available. ${unavailableReason}`);
   return operation;
 }
 
-export function searchOperations(query?: string, category?: string): OperationHit[] {
-  const needle = query?.trim().toLowerCase() ?? "";
-  const categoryNeedle = category?.trim().toLowerCase();
-  return loadCatalog()
-    .operations.filter((operation) => {
-      if (categoryNeedle && operation.category.toLowerCase() !== categoryNeedle) return false;
-      if (!needle) return true;
-      const description = descriptionFor(operation.name).toLowerCase();
-      return operation.name.toLowerCase().includes(needle) || description.includes(needle);
-    })
-    .map(toHit);
+/** Check every step up front, so a typo in step 5 does not cost the first four. */
+export function resolveRecipe(recipe: RecipeStep[]): ResolvedStep[] {
+  return recipe.map((step) => {
+    const operation = requireRunnable(step.op);
+    const args = resolveArgs(operation.name, operation.args, step.args);
+    const inputFormatAt = inputFormatIndex(operation.args);
+    return {
+      op: operation.name,
+      args,
+      ...(inputFormatAt >= 0 ? { inputFormatAt } : {}),
+      ...(returnsBytes(operation.args, args) ? { returnsBytes: true } : {}),
+      ...(operation.name === "Render Markdown" || args.includes("HTML") ? { returnsHtml: true } : {}),
+    };
+  });
 }
 
-type HelpRecord = {
-  name?: string;
-  description?: string;
-  inputType?: string;
-  outputType?: string;
-  args?: unknown[];
-};
+/** Search hits, best first. Hits name their arguments, so a call often needs no describe_operation. */
+export function searchOperations(query: string, options: { category?: string; limit?: number } = {}): {
+  total: number;
+  operations: OperationHit[];
+} {
+  const allowed = options.category?.trim()
+    ? new Set(requireCategory(options.category).operations.map((operation) => operation.name))
+    : undefined;
+  const found = rank(loadCatalog().index, query, allowed).map((name) => requireOperation(name));
+  return {
+    total: found.length,
+    operations: found.slice(0, options.limit ?? 10).map((operation) => {
+      const args = describeArgs(operation.args).map((arg) => arg.name);
+      const { available, unavailableReason } = availabilityFor(operation);
+      return {
+        name: operation.name,
+        category: operation.category,
+        description: plainText(operation.description, 160),
+        ...(args.length > 0 ? { args: args.slice(0, 12) } : {}),
+        ...(available ? {} : { available, unavailableReason }),
+      };
+    }),
+  };
+}
 
-type ChefModule = {
-  help: (input: string) => HelpRecord[] | null;
-};
-
-let chefModule: Promise<ChefModule> | null = null;
-
-export function loadChef(): Promise<ChefModule> {
-  if (!chefModule) {
-    chefModule = (async () => {
-      try {
-        const log = await import("loglevel");
-        log.default.setLevel("silent");
-      } catch {
-        // Best-effort. CyberChef still runs if loglevel is not hoisted.
-      }
-      const imported = await import("cyberchef");
-      return imported.default as ChefModule;
-    })();
-  }
-  return chefModule;
+/** Every operation name, grouped by category, for browsing without a query. */
+export function operationNames(category?: string): Record<string, string[]> {
+  const { categories } = loadCatalog();
+  const chosen = category?.trim() ? [requireCategory(category)] : categories;
+  return Object.fromEntries(chosen
+    .filter((entry) => entry.operations.length > 0)
+    .map((entry) => [entry.name, entry.operations.map((operation) => operation.name)]));
 }
 
 export type OperationDescription = {
   name: string;
+  category: string;
   description: string;
   inputType: string;
   outputType: string;
-  args: unknown[];
-  available: boolean;
+  args: ArgDescription[];
+  available?: false;
   unavailableReason?: string;
 };
 
-export async function describeOperation(name: string): Promise<OperationDescription> {
-  const query = name.trim();
-  const exact = findOperation(query);
-  const operation =
-    exact ??
-    searchOperations(query)
-      .filter((hit) => hit.name.toLowerCase().includes(query.toLowerCase()))
-      .sort((left, right) => left.name.length - right.name.length || left.name.localeCompare(right.name))[0];
-  if (!operation) {
-    throw new ChefInputError(`Unknown operation "${name}". Use search_operations to find a name.`);
-  }
-  const target = requireOperation(operation.name);
-  const chef = await loadChef();
-  const matches = chef.help(target.name);
-  const record = matches?.find((match) => match.name === target.name) ?? matches?.[0];
-  if (!record) {
-    throw new ChefInputError(`CyberChef help returned no record for "${target.name}".`);
-  }
-  const availability = availabilityFor(target);
+export function describeOperation(name: string): OperationDescription {
+  // "AES" is not an operation, but AES Decrypt is a better answer than an error.
+  const partial = () => rank(loadCatalog().index, name)
+    .find((candidate) => candidate.toLowerCase().includes(name.trim().toLowerCase()));
+  const operation = findOperation(name) ?? requireOperation(partial() ?? name);
+  const { available, unavailableReason } = availabilityFor(operation);
   return {
-    name: target.name,
-    description: record.description ?? "",
-    inputType: record.inputType ?? "",
-    outputType: record.outputType ?? "",
-    args: Array.isArray(record.args) ? record.args : [],
-    available: availability.available,
-    ...(availability.unavailableReason ? { unavailableReason: availability.unavailableReason } : {}),
+    name: operation.name,
+    category: operation.category,
+    description: plainText(operation.description, 1_500),
+    inputType: operation.inputType,
+    outputType: operation.outputType,
+    args: describeArgs(operation.args),
+    ...(available ? {} : { available, unavailableReason }),
   };
 }

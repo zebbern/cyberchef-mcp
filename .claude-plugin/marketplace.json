@@ -1,0 +1,14 @@
+{
+  "name": "cyberchef-mcp",
+  "description": "CyberChef for AI agents.",
+  "owner": {
+    "name": "zebbern"
+  },
+  "plugins": [
+    {
+      "name": "cyberchef",
+      "source": "./",
+      "description": "MCP server for CyberChef. Decode, encode, encrypt, hash, and parse data over stdio."
+    }
+  ]
+}

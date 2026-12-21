@@ -1,78 +1,112 @@
 # Reference
 
-Argument schemas for the 15 always-on tools are in [tools.json](tools.json). Every CyberChef operation, including argument names and types, is in [operations.json](operations.json). `node scripts/export-docs.mjs` rewrites both files from the server.
+Argument schemas for the 15 always-on tools are in [tools.json](tools.json). Every CyberChef operation, with its argument names, types, defaults, and accepted values, is in [operations.json](operations.json).
 
-CyberChef 11.5.0, stdio. These tools stay registered for the whole session.
+CyberChef 11.7.0, stdio. These tools stay registered for the whole session.
 
 | Tool | Role |
 | --- | --- |
-| `list_categories` | Category names and operation counts. Matching ignores case, so `Data Format` matches `Data format`. |
-| `search_operations` | Full catalog, including Networking and operations the Node API cannot run. Each hit has `name`, `category`, `description`, and `available`. |
-| `describe_operation` | Description, input type, output type, and arguments. Unavailable operations are still described. |
-| `run_operation` | One operation by name. `args` is a positional list or a named object. Omit `args` to use CyberChef's defaults. |
-| `bake` | A `{ op, args }` recipe, including a list from `load_recipe` or a clean-JSON recipe saved in the web app. |
-| `magic` | Magic. See below. |
-| `specialist` | A short decode ladder. See below. |
-| `save_recipe` / `load_recipe` | Store a named recipe and return it later. The name match ignores case. Saving the same name replaces the steps. |
+| `search_operations` | Operations that do what the query says, best match first. Without a query, every operation name by category. |
+| `describe_operation` | What an operation does and its arguments. |
+| `run_operation` | One operation by name. |
+| `bake` | Several operations in order, or a saved recipe by name. |
+| `magic` | Detects how data is encoded and decodes it. See below. |
+| `specialist` | Decodes data that `magic` could not. See below. |
+| `list_categories` | Category names and operation counts. |
+| `save_recipe` / `load_recipe` | Store a named recipe, or return its steps. |
 | `list_recipes` / `delete_recipe` | List saved names and step counts, or remove one. |
-| `enable_category` / `disable_category` | Mount or unmount every operation in a category as its own tool. |
-| `enable_operations` / `disable_operations` | Mount or unmount an explicit name list. |
+| `enable_operations` / `disable_operations` | Add or remove named operations as tools of their own. |
+| `enable_category` / `disable_category` | The same for a whole category. |
 
-Mounted tools are named `cc_` plus a slug of the operation name. Disabling removes only those tools.
+Mounted tools are named `cc_` plus a slug of the operation name. Disabling removes only those tools. An operation mounted both by name and by category stays until both are disabled.
+
+An unknown tool field, operation, argument, or value is an error that lists what is accepted.
+
+## Search
+
+`query` is what the operation should do, or part of its name: `base64 decode`, `hex to text`, `sha256`, `decrypt aes`. The result is `total` and `operations`. Each hit has `name`, `category`, a one-line `description`, and the names of its `args`. `limit` is 10 by default and 50 at most. `category` limits the search to one category.
+
+An operation that cannot run has `available: false` and `unavailableReason`.
+
+## Arguments
+
+`args` is an object of argument names and values, or a list in CyberChef's order. An argument that is left out keeps its CyberChef default. Names ignore case, spaces, and punctuation, so `removeNonAlphabetChars` is `Remove non-alphabet chars`.
+
+- `choice` and `preset` take one of the listed values, or `{ "option": "Raw" }`. A `preset` fills in the arguments in `sets`, unless those are given too.
+- `string` may list `suggestions`. A suggestion's label works, and so does any other value.
+- `encoded string`, such as a key, is `{ "option": "UTF8", "string": "my secret" }`. `option` says how `string` is written. A plain string uses the default option. Text that does not fit its option, such as `my secret` as `Hex`, is an error, and so is any other field.
+- `usedWhen` means the argument only counts when another one has that value.
+- When two arguments share a name, the second is `Name_2`. Plain `Name` goes to the one in use.
 
 ## Input and output
 
 `run_operation`, `bake`, `magic`, `specialist`, and mounted tools take one of these:
 
-- `input` plus `inputEncoding`: `utf8` (default), `base64`, or `hex`.
-- `inputPath`: a file, or a folder. A folder runs the same operation or recipe on each file, including nested files, up to 200 files. File bytes are used as-is, so `inputEncoding` is ignored. A folder stops at `CYBERCHEF_FOLDER_TIMEOUT_MS`; the result keeps what ran, with `truncated: true` and `remainingFiles`.
+- `input` plus `inputEncoding`: `utf8` (default), `base64`, or `hex`. Input that is not valid Base64 or hex is an error.
+- `inputPath`: a file, or a folder of up to 200 files, nested files included. File bytes are used as they are, so `inputEncoding` is ignored.
 
-Pass `input` or `inputPath`, not both.
+A path may start with `~`.
 
-`outputPath` writes the raw bytes. For one input it is a file path. For a folder it is a folder, and each result keeps its relative name. Binary results such as Gzip are written as bytes, not as the base64 text shown in the tool result.
+Ciphers and parsers with an `Input` argument read `Hex` by default. They get the exact bytes either way: set `Input` to `Raw` for text, and leave it for hex or for binary data, such as a file or the result of From Base64.
 
-The tool result is JSON. Valid UTF-8 is `encoding: "utf8"`. Anything else is `encoding: "base64"`. There is no clipboard. This process has no window.
+The result is JSON with `output`, `encoding`, and `type`. Text has `encoding: "utf8"`. Binary has `encoding: "base64"`. Output past `CYBERCHEF_MAX_OUTPUT_CHARS` is cut, with `truncated: true` and a `note` that gives the full length.
+
+`outputPath` writes all of the raw bytes. The result then has `outputPath`, `byteLength`, and a short `preview` (`previewHex` for binary) in place of `output`. An existing file is refused unless `overwrite` is `true`.
+
+Unzip, Untar, Extract Files, and Split Colour Channels unpack files. One file comes back as `output`, with its name in `fileName`. Several come back as `files`, each with `name`, `output`, and `encoding`, and `outputPath` is then the folder to save them in. A name that would leave that folder is changed, and `savedAs` gives the new one. A recipe step works on one file, so a step after several is an error.
+
+Some CyberChef results are web pages, and come back as text. Diff marks changes as `[-removed-]` and `{+added+}`. Regular expression marks matches as `[[match]]`, unless `Output format` lists them. Table cells are separated by tabs. To Table with `Format` set to `HTML`, and Render Markdown, return HTML.
+
+For a folder, `outputPath` is a folder too, and each result keeps its relative name. The result lists `files`. A file that fails is in `failures` with its `error`, and the other files still run. `files` share the output limit. When they do not fit, `unlistedFiles` counts the ones that were saved but not listed. Without `outputPath`, the run stops there, with `truncated: true` and `remainingFiles`. A folder also stops at `CYBERCHEF_FOLDER_TIMEOUT_MS` and keeps what ran. An output folder inside the input folder is not read as input.
+
+Cancelling a call stops the operation that is running. A client that asks for progress gets one update per file, or per attempt in `specialist`.
 
 ## Recipes
 
-`save_recipe` stores the same `{ op, args }` list that `bake` accepts. `load_recipe` returns that list. `bake` does not read the file itself. Pass the loaded `recipe` array on the later `bake` call. The input can change.
+A recipe is a list of steps: `[{ "op": "From Base64" }, { "op": "Gunzip" }]`. A step without arguments may be only its name. JSON recipes saved by the CyberChef web app work, and their `disabled` steps are skipped.
 
-The default file is `~/.cyberchef/recipes.json`. A different path is [Configuration](configuration.md).
+If a step fails, the error names the step and shows what the step before gave it.
 
-A name is a non-empty string without path separators.
+`save_recipe` checks operation names and arguments, then stores the steps in `~/.cyberchef/recipes.json`. A different path is in [Configuration](configuration.md). Saving a name again replaces it. Names ignore case and cannot contain path separators. `bake` takes a saved name as `recipe`.
 
 ## Magic
 
-`depth` is how many decode steps Magic may chain. The default is `3`. The minimum is `0`.
+`magic` returns:
 
-`intensive` is Intensive mode. The default is `false`. It brute-forces more encodings and is slower.
+- `decoded`: whether a decoding made sense.
+- `recipe`, `output`, `encoding`, `type`: the best decoding, in full. The recipe works in `bake`.
+- `fileName` or `files`: what an archive held.
+- `fileType`, `language`: what the output looks like, when known.
+- `candidates`: other decodings, with a preview of each.
+- `inputFileType`: the type of the input, when it is a known file.
+- `note`: what to try next, when nothing was decoded.
 
-`languageSupport` is extensive language support. The default is `false`.
+`crib` is part of the plaintext, as text or a regular expression. Case is ignored. With a crib, only decodings that contain it count, and `matchedCrib` says whether one did.
 
-`crib` is known plaintext or a regular expression used to keep matching results. The default is empty. A crib regex is matched against the first 10,000 characters of a candidate and stops after 250 ms.
+`depth` is how many decode steps Magic may chain, `3` by default. `intensive` also tries one-byte XOR keys, bit rotations, and character encodings, and is much slower. `languageSupport` checks for every language.
+
+With `outputPath`, nothing is written unless something was decoded.
 
 ## Specialist
 
-`specialist` runs a short ladder and returns every attempt that produced output. With no prefix, the first attempt is Magic. Each later attempt bakes one undo operation, then runs Magic. The undo operations are From Base64, From Base32, From Base58, From Hex, URL Decode, From Quoted Printable, Gunzip, Zlib Inflate, and Raw Inflate. XOR Brute Force and ROT13 Brute Force run after those, without a following Magic step. Each one already returns a report of many keys.
+`specialist` returns the same fields as `magic`. It makes up to 12 attempts:
 
-A prefix is a recipe. It is baked once and stays on every attempt. The first attempt is that prefix, then Magic. An undo operation that is already the last prefix step is skipped. An unknown prefix operation fails the call. A later decoder that throws is skipped.
+1. Magic.
+2. One decoder, then Magic: From Base64, From Base32, From Base58, From Hex, URL Decode, From Quoted Printable, Gunzip, Zlib Inflate, and Raw Inflate. A decoder that cannot apply to the data is skipped.
+3. XOR Brute Force and ROT13 Brute Force, which try every one-byte key and every amount. Hex and Base64 input also gets this after it is decoded.
 
-`maxAttempts` limits how many attempts run. Omit it to run the full ladder. `depth`, `intensive`, `languageSupport`, and `crib` are passed to every Magic call. The same crib is passed to the brute-force operations. A crib match stops the ladder. Magic returning a result is not itself a match. `hit` is true only when a candidate contains the crib.
+A crib match stops the ladder. A text crib is searched for in the first megabyte, and a regular expression in less. Without a crib, results that make sense come first. An XOR or ROT13 key is a guess from English letter frequency, and `note` says so. Text under 12 characters is too short to guess a key for. Pass a crib when you can.
 
-The top-level `output`, `encoding`, and `type` are the winning candidate, so `outputPath` writes those bytes. `candidates` lists `rank`, `recipe`, `output`, `encoding`, `type`, and `matchedCrib`. `reason` is `crib` when a candidate matched the crib, otherwise `local`.
+`prefix` is a recipe for steps you already know. It runs before every attempt and is part of the `recipe` in the result. `maxAttempts` stops earlier. `failures` lists attempts that threw or timed out.
 
-Local order puts a crib match first, then UTF-8 output that differs from the input, then the attempt order.
-
-The ladder stops at `CYBERCHEF_SPECIALIST_TIMEOUT_MS`. The default is `180000`. Each Magic call uses the remaining time, capped by `CYBERCHEF_MAGIC_TIMEOUT_MS`. A folder runs the ladder on each file, up to 200 files.
-
-Magic is a flow-control operation, so a candidate recipe that contains Magic cannot be passed to `bake`. Replay the earlier steps with `bake`, then call `magic`.
+The ladder stops at `CYBERCHEF_SPECIALIST_TIMEOUT_MS` and keeps what it found, with `truncated: true` and `remainingAttempts`.
 
 ## Limits
 
-Search still lists operations the Node API will not run. `available` is `false`, and `bake` or `run_operation` returns an error.
+CyberChef cannot run these outside the web app:
 
-Flow control: Fork, Merge, Jump, Conditional Jump, Label, and Comment. A straight recipe does not need them. Fork splits input and runs the following steps on each piece. Merge joins those pieces. Label, Jump, and Conditional Jump move through the recipe. Comment does not change the data. Call `bake` once per piece instead of putting the branch inside the recipe.
+- Flow control: Fork, Merge, Subsection, Register, Jump, Conditional Jump, Label, Return, and Comment. Call `bake` once per piece instead.
+- Magic, which is the `magic` tool here.
+- JavaScript Beautify, JavaScript Minify, JavaScript Parser, Syntax highlighter, and Optical Character Recognition.
 
-Also unavailable: JavaScript Beautify, JavaScript Minify, JavaScript Parser, and Syntax highlighter.
-
-Networking operations stay runnable unless [Configuration](configuration.md) turns them off. When they are off, search still returns them with `available: false`.
+`HTTP request` and `DNS over HTTPS` are the only operations that use the network. [Configuration](configuration.md) can turn them off.

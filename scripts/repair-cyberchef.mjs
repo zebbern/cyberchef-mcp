@@ -1,12 +1,14 @@
 /**
- * CyberChef 11.5.0's postinstall calls grunt, which is not installed when the
- * package is consumed as a dependency. These two patches are the postinstall
- * steps that the Node API actually needs, applied idempotently.
+ * CyberChef's postinstall calls grunt, which is not installed when the
+ * package is consumed as a dependency. The crypto-api and snackbarjs patches are
+ * the postinstall steps that the Node API actually needs. The other patches let
+ * operations run that fail otherwise: Argon2, LM Hash with Generate all hashes,
+ * and Fuzzy Match. All are applied idempotently.
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-const root = process.cwd();
+const root = path.resolve(import.meta.dirname, "..");
 
 function packageDirs(name) {
   const found = [];
@@ -66,6 +68,45 @@ function patchSnackbar(dir) {
   return true;
 }
 
+function patchText(filePath, before, after, broken) {
+  const content = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+  if (content.includes(after)) return;
+  if (!content.includes(before)) {
+    console.error(`repair-cyberchef: ${filePath} is not what this patch expects. ${broken} will not run.`);
+    return;
+  }
+  writeFileSync(filePath, content.replace(before, () => after));
+}
+
+/**
+ * The Argon2 loader passes a file path to fetch() whenever fetch exists. Node's
+ * fetch refuses file paths, so skip it there and let the loader read the file.
+ */
+function patchArgon2(dir) {
+  const guard = '&&typeof fetch==="function"){return fetch(wasmBinaryFile';
+  patchText(path.join(dir, "dist", "argon2.js"), guard, `&&!ENVIRONMENT_IS_NODE${guard}`, "The Argon2 operations");
+}
+
+/** Node's OpenSSL no longer has single DES. Triple DES with one key repeated is the same cipher. */
+function patchNtlm(dir) {
+  patchText(
+    path.join(dir, "lib", "smbhash.js"),
+    "crypto.createCipheriv('DES-ECB', z, '')",
+    "crypto.createCipheriv('des-ede3', Buffer.concat([z, z, z]), '')",
+    "LM Hash and Generate all hashes",
+  );
+}
+
+/** It passes a variable to the call that is about to define it. An empty list is what the call needs. */
+function patchFuzzyMatch(dir) {
+  patchText(
+    path.join(dir, "src", "core", "lib", "FuzzyMatch.mjs"),
+    "                matches,\n                recursiveMatches,\n",
+    "                matches,\n                [],\n",
+    "Fuzzy Match",
+  );
+}
+
 const cryptoDirs = packageDirs("crypto-api");
 if (cryptoDirs.length === 0) {
   console.error("repair-cyberchef: crypto-api was not found. Run npm install --ignore-scripts first.");
@@ -74,4 +115,7 @@ if (cryptoDirs.length === 0) {
 let patched = 0;
 for (const dir of cryptoDirs) patched += patchCryptoApi(dir);
 for (const dir of packageDirs("snackbarjs")) patchSnackbar(dir);
+for (const dir of packageDirs("argon2-browser")) patchArgon2(dir);
+for (const dir of packageDirs("ntlm")) patchNtlm(dir);
+for (const dir of packageDirs("cyberchef")) patchFuzzyMatch(dir);
 console.error(`repair-cyberchef: crypto-api packages ${cryptoDirs.length}, files updated ${patched}`);

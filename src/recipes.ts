@@ -1,15 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
+import { resolveArgs } from "./arguments.ts";
+import { requireOperation } from "./catalog.ts";
 import { ChefInputError } from "./errors.ts";
 import type { RecipeStep } from "./protocol.ts";
+import { resolvePath } from "./settings.ts";
 
 type RecipeStore = Record<string, RecipeStep[]>;
 
-export function recipeFilePath(): string {
-  const configured = process.env.CYBERCHEF_RECIPE_PATH?.trim();
-  if (configured) return path.resolve(configured);
-  return path.join(homedir(), ".cyberchef", "recipes.json");
+function recipeFilePath(): string {
+  return resolvePath(process.env.CYBERCHEF_RECIPE_PATH?.trim() || "~/.cyberchef/recipes.json");
 }
 
 function assertName(name: string): string {
@@ -20,7 +20,7 @@ function assertName(name: string): string {
   return trimmed;
 }
 
-export function assertRecipe(recipe: unknown): RecipeStep[] {
+function assertRecipe(recipe: unknown): RecipeStep[] {
   if (!Array.isArray(recipe) || recipe.length === 0) {
     throw new ChefInputError("Recipe must be a non-empty list of { op, args } steps.");
   }
@@ -66,9 +66,23 @@ function keyFor(store: RecipeStore, name: string): string | undefined {
   return Object.keys(store).find((key) => key.toLowerCase() === wanted);
 }
 
+function requireKey(store: RecipeStore, name: string): string {
+  const key = keyFor(store, name);
+  if (key) return key;
+  const saved = Object.keys(store);
+  throw new ChefInputError(
+    `No saved recipe named "${name}". ${saved.length > 0 ? `Saved recipes: ${saved.join(", ")}.` : "No recipes are saved."}`,
+  );
+}
+
 export function saveRecipe(name: string, recipe: unknown): { name: string; steps: number } {
   const savedName = assertName(name);
-  const steps = assertRecipe(recipe);
+  const steps = assertRecipe(recipe).map((step) => {
+    const operation = requireOperation(step.op);
+    // A typo is easier to fix now than when the recipe is loaded another day.
+    resolveArgs(operation.name, operation.args, step.args);
+    return { ...step, op: operation.name };
+  });
   const store = readStore();
   const key = keyFor(store, savedName) ?? savedName;
   store[key] = steps;
@@ -79,8 +93,7 @@ export function saveRecipe(name: string, recipe: unknown): { name: string; steps
 export function loadRecipe(name: string): { name: string; recipe: RecipeStep[] } {
   const savedName = assertName(name);
   const store = readStore();
-  const key = keyFor(store, savedName);
-  if (!key) throw new ChefInputError(`No saved recipe named ${savedName}.`);
+  const key = requireKey(store, savedName);
   return { name: key, recipe: assertRecipe(store[key]) };
 }
 
@@ -93,8 +106,7 @@ export function listRecipes(): { name: string; steps: number }[] {
 export function deleteRecipe(name: string): { name: string } {
   const savedName = assertName(name);
   const store = readStore();
-  const key = keyFor(store, savedName);
-  if (!key) throw new ChefInputError(`No saved recipe named ${savedName}.`);
+  const key = requireKey(store, savedName);
   delete store[key];
   writeStore(store);
   return { name: key };

@@ -2,44 +2,26 @@
   "server": "cyberchef",
   "tools": [
     {
-      "name": "list_categories",
-      "title": "List categories",
-      "description": "List CyberChef categories and how many operations each one contains. An optional name is matched without case sensitivity, so Data Format matches Data format.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "Category name. Matching is case-insensitive. Omit to list every category."
-          }
-        },
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "annotations": {
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
       "name": "search_operations",
       "title": "Search operations",
-      "description": "Search the full CyberChef catalog, including Networking and operations the Node API cannot run. Each hit has name, category, description, and available.",
+      "description": "Find CyberChef operations by what they do, best match first: \"base64 decode\", \"hex to text\", \"sha256\". Each hit lists its argument names. Without a query, returns every operation name by category.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "query": {
             "type": "string",
-            "description": "Case-insensitive match against the operation name and description. Omit to return the whole catalog."
+            "description": "What the operation should do, or part of its name."
           },
           "category": {
             "type": "string",
-            "description": "Category filter. Matching is case-insensitive."
+            "description": "Only this category."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10,
+            "description": "How many hits to return."
           }
         },
         "additionalProperties": false,
@@ -58,13 +40,13 @@
     {
       "name": "describe_operation",
       "title": "Describe operation",
-      "description": "Return the CyberChef help record for an operation: description, input type, output type, and arguments. Unavailable operations are still described.",
+      "description": "What an operation does and its arguments, with defaults and accepted values. An argument of type \"encoded string\", such as a key, is { option, string }, where option says how string is written.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "description": "Operation name. AES matches an AES operation; full names such as AES Encrypt are exact."
+            "description": "Operation name, such as AES Decrypt."
           }
         },
         "required": [
@@ -86,17 +68,30 @@
     {
       "name": "run_operation",
       "title": "Run operation",
-      "description": "Run one CyberChef operation by name without mounting it. Pass input, or inputPath for a file or folder. outputPath writes the raw bytes. args is the positional list used by saved recipes, or a named object. Output is JSON { output, encoding, type }.",
+      "description": "Run one CyberChef operation. Returns { output, encoding, type }; encoding is base64 when the result is binary. An archive with several files gives files instead of output.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "description": "Operation name."
+            "description": "Operation name, such as From Base64."
+          },
+          "args": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": {}
+              },
+              {
+                "type": "array",
+                "items": {}
+              }
+            ],
+            "description": "By name, such as {\"Alphabet\": \"A-Za-z0-9-_\"}, or a positional list. Defaults fill the rest."
           },
           "input": {
             "type": "string",
-            "description": "Data to process. Omit when inputPath is set."
+            "description": "Data as text. Give this or inputPath."
           },
           "inputEncoding": {
             "type": "string",
@@ -106,18 +101,20 @@
               "hex"
             ],
             "default": "utf8",
-            "description": "How to decode input. Ignored when inputPath is set."
+            "description": "How input is written. base64 and hex pass binary data."
           },
           "inputPath": {
             "type": "string",
-            "description": "File or folder to open as input. A folder runs the operation on each file, including nested files."
+            "description": "A file, or a folder to process every file in it."
           },
           "outputPath": {
             "type": "string",
-            "description": "File path for one input, or a folder when inputPath is a folder. The raw bytes are written there."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
           },
-          "args": {
-            "description": "Positional argument list or named argument object. Omit to use defaults."
+          "overwrite": {
+            "type": "boolean",
+            "default": false,
+            "description": "Let outputPath replace existing files."
           }
         },
         "required": [
@@ -128,7 +125,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
         "openWorldHint": true
       },
@@ -139,13 +136,49 @@
     {
       "name": "bake",
       "title": "Bake recipe",
-      "description": "Run a CyberChef recipe, the same { op, args } list the Node API, the web app, and load_recipe accept. Pass input, or inputPath for a file or folder. outputPath writes the raw bytes.",
+      "description": "Run several CyberChef operations in order, each on the result of the one before. Takes recipes saved as JSON by the CyberChef web app. An error names the step that failed and what it was given.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "recipe": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "op": {
+                      "type": "string"
+                    },
+                    "args": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": {}
+                        },
+                        {
+                          "type": "array",
+                          "items": {}
+                        }
+                      ],
+                      "description": "By name, such as {\"Alphabet\": \"A-Za-z0-9-_\"}, or a positional list. Defaults fill the rest."
+                    }
+                  },
+                  "required": [
+                    "op"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Steps in order, such as [{\"op\": \"From Base64\"}, {\"op\": \"Gunzip\"}], or the name of a saved recipe."
+          },
           "input": {
             "type": "string",
-            "description": "Data to process. Omit when inputPath is set."
+            "description": "Data as text. Give this or inputPath."
           },
           "inputEncoding": {
             "type": "string",
@@ -155,35 +188,20 @@
               "hex"
             ],
             "default": "utf8",
-            "description": "How to decode input. Ignored when inputPath is set."
+            "description": "How input is written. base64 and hex pass binary data."
           },
           "inputPath": {
             "type": "string",
-            "description": "File or folder to open as input. A folder bakes each file, including nested files."
+            "description": "A file, or a folder to process every file in it."
           },
           "outputPath": {
             "type": "string",
-            "description": "File path for one input, or a folder when inputPath is a folder. The raw bytes are written there."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
           },
-          "recipe": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "op": {
-                  "type": "string",
-                  "description": "Operation name."
-                },
-                "args": {
-                  "description": "Positional argument list or named argument object."
-                }
-              },
-              "required": [
-                "op"
-              ],
-              "additionalProperties": false
-            },
-            "description": "Recipe steps in order."
+          "overwrite": {
+            "type": "boolean",
+            "default": false,
+            "description": "Let outputPath replace existing files."
           }
         },
         "required": [
@@ -194,7 +212,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
         "openWorldHint": true
       },
@@ -205,13 +223,13 @@
     {
       "name": "magic",
       "title": "Magic",
-      "description": "Run CyberChef Magic on input or on each file in inputPath. depth, intensive mode, extensive language support, and an optional crib filter the speculative decode. outputPath writes the raw bytes. This uses a longer timeout than bake.",
+      "description": "Detect how data is encoded and decode it, through several layers if needed. Returns decoded, the recipe that worked, the full output, and other candidates with a preview. Start here with unknown data.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "input": {
             "type": "string",
-            "description": "Data to inspect. Omit when inputPath is set."
+            "description": "Data as text. Give this or inputPath."
           },
           "inputEncoding": {
             "type": "string",
@@ -221,15 +239,20 @@
               "hex"
             ],
             "default": "utf8",
-            "description": "How to decode input. Ignored when inputPath is set."
+            "description": "How input is written. base64 and hex pass binary data."
           },
           "inputPath": {
             "type": "string",
-            "description": "File or folder to open as input. A folder runs Magic on each file, including nested files."
+            "description": "A file, or a folder to process every file in it."
           },
           "outputPath": {
             "type": "string",
-            "description": "File path for one input, or a folder when inputPath is a folder. The raw bytes are written there."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "default": false,
+            "description": "Let outputPath replace existing files."
           },
           "depth": {
             "type": "integer",
@@ -240,17 +263,17 @@
           "intensive": {
             "type": "boolean",
             "default": false,
-            "description": "Intensive mode. Brute-forces more encodings and is much slower."
+            "description": "Also try every one-byte XOR key, bit rotation and character encoding. Much slower."
           },
           "languageSupport": {
             "type": "boolean",
             "default": false,
-            "description": "Extensive language support."
+            "description": "Check for every language, not only the common ones."
           },
           "crib": {
             "type": "string",
             "default": "",
-            "description": "Known plaintext or regular expression used to filter results."
+            "description": "Part of the plaintext, as text or a regular expression, such as flag{. Case is ignored. Only decodings that contain it count."
           }
         },
         "additionalProperties": false,
@@ -258,7 +281,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
         "openWorldHint": false
       },
@@ -269,13 +292,13 @@
     {
       "name": "specialist",
       "title": "Specialist",
-      "description": "Run a short decode ladder. With no prefix the first attempt is Magic, then each common decoder followed by Magic. A prefix such as From Base64 is baked once and stays on every attempt. XOR Brute Force and ROT13 Brute Force are attempts of their own and are not followed by Magic. A crib match stops the ladder. The result lists every attempt that produced output.",
+      "description": "Decode data that magic could not. Runs Magic, then forces each common decoder followed by Magic, then tries every one-byte XOR key and every ROT13 amount, also under hex and Base64. Returns the same fields as magic, plus failures. Slower than magic, and much more reliable with a crib.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "input": {
             "type": "string",
-            "description": "Data to inspect. Omit when inputPath is set."
+            "description": "Data as text. Give this or inputPath."
           },
           "inputEncoding": {
             "type": "string",
@@ -285,15 +308,20 @@
               "hex"
             ],
             "default": "utf8",
-            "description": "How to decode input. Ignored when inputPath is set."
+            "description": "How input is written. base64 and hex pass binary data."
           },
           "inputPath": {
             "type": "string",
-            "description": "File or folder to open as input. A folder runs the ladder on each file, including nested files."
+            "description": "A file, or a folder to process every file in it."
           },
           "outputPath": {
             "type": "string",
-            "description": "File path for one input, or a folder when inputPath is a folder. The winning candidate's raw bytes are written there."
+            "description": "Save the raw bytes here and return only a preview. A folder when inputPath is one, or when the result is several files."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "default": false,
+            "description": "Let outputPath replace existing files."
           },
           "prefix": {
             "type": "array",
@@ -301,11 +329,20 @@
               "type": "object",
               "properties": {
                 "op": {
-                  "type": "string",
-                  "description": "Operation name."
+                  "type": "string"
                 },
                 "args": {
-                  "description": "Positional argument list or named argument object."
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": {}
+                    },
+                    {
+                      "type": "array",
+                      "items": {}
+                    }
+                  ],
+                  "description": "By name, such as {\"Alphabet\": \"A-Za-z0-9-_\"}, or a positional list. Defaults fill the rest."
                 }
               },
               "required": [
@@ -313,33 +350,33 @@
               ],
               "additionalProperties": false
             },
-            "description": "Steps baked once and kept in front of every attempt."
+            "description": "Steps you already know come first. They run before every attempt."
           },
           "depth": {
             "type": "integer",
             "minimum": 0,
             "default": 3,
-            "description": "How many decode steps Magic may chain on each Magic attempt."
+            "description": "How many decode steps Magic may chain."
           },
           "intensive": {
             "type": "boolean",
             "default": false,
-            "description": "Intensive mode for every Magic attempt. Brute-forces more encodings and is much slower."
+            "description": "Also try every one-byte XOR key, bit rotation and character encoding. Much slower."
           },
           "languageSupport": {
             "type": "boolean",
             "default": false,
-            "description": "Extensive language support for every Magic attempt."
+            "description": "Check for every language, not only the common ones."
           },
           "crib": {
             "type": "string",
             "default": "",
-            "description": "Known plaintext or regular expression. A match stops the ladder."
+            "description": "Part of the plaintext, as text or a regular expression, such as flag{. Case is ignored. Only decodings that contain it count."
           },
           "maxAttempts": {
             "type": "integer",
             "minimum": 1,
-            "description": "How many ladder attempts to run. Omit to run the full ladder."
+            "description": "Stop after this many attempts. The full ladder has 12."
           }
         },
         "additionalProperties": false,
@@ -347,126 +384,31 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
-        "openWorldHint": true
+        "openWorldHint": false
       },
       "execution": {
         "taskSupport": "forbidden"
       }
     },
     {
-      "name": "enable_category",
-      "title": "Enable category",
-      "description": "Mount every operation in a category as its own cc_<slug> tool for this session. The category name is matched without case sensitivity.",
+      "name": "list_categories",
+      "title": "List categories",
+      "description": "CyberChef's categories and how many operations each has.",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "category": {
+          "name": {
             "type": "string",
-            "description": "Category name, for example Data format or Encryption / Encoding."
+            "description": "Only this category."
           }
         },
-        "required": [
-          "category"
-        ],
         "additionalProperties": false,
         "$schema": "http://json-schema.org/draft-07/schema#"
       },
       "annotations": {
-        "readOnlyHint": false,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
-      "name": "disable_category",
-      "title": "Disable category",
-      "description": "Remove the cc_<slug> tools mounted for a category. Search, bake, magic, specialist, recipe save/load, and the enable/disable tools stay registered.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "category": {
-            "type": "string",
-            "description": "Category name. Matching is case-insensitive."
-          }
-        },
-        "required": [
-          "category"
-        ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "annotations": {
-        "readOnlyHint": false,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
-      "name": "enable_operations",
-      "title": "Enable operations",
-      "description": "Mount only the named operations as cc_<slug> tools. Use this when a whole category would be larger than you need.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "names": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "minItems": 1,
-            "description": "Operation names to mount."
-          }
-        },
-        "required": [
-          "names"
-        ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "annotations": {
-        "readOnlyHint": false,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
-      "name": "disable_operations",
-      "title": "Disable operations",
-      "description": "Remove cc_<slug> tools for the named operations. Always-on tools are never removed.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "names": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "minItems": 1,
-            "description": "Operation names to unmount."
-          }
-        },
-        "required": [
-          "names"
-        ],
-        "additionalProperties": false,
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "annotations": {
-        "readOnlyHint": false,
+        "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false
@@ -478,13 +420,13 @@
     {
       "name": "save_recipe",
       "title": "Save recipe",
-      "description": "Store a named recipe on disk. Saving the same name again replaces the stored steps. The file is CYBERCHEF_RECIPE_PATH, or ~/.cyberchef/recipes.json when that variable is unset.",
+      "description": "Store a recipe on disk under a name, for bake to run in any later session. Saving a name again replaces it.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "description": "Name used to load the recipe later. Matching ignores case."
+            "description": "Name for the recipe. Case is ignored."
           },
           "recipe": {
             "type": "array",
@@ -492,11 +434,20 @@
               "type": "object",
               "properties": {
                 "op": {
-                  "type": "string",
-                  "description": "Operation name."
+                  "type": "string"
                 },
                 "args": {
-                  "description": "Positional argument list or named argument object."
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": {}
+                    },
+                    {
+                      "type": "array",
+                      "items": {}
+                    }
+                  ],
+                  "description": "By name, such as {\"Alphabet\": \"A-Za-z0-9-_\"}, or a positional list. Defaults fill the rest."
                 }
               },
               "required": [
@@ -504,8 +455,7 @@
               ],
               "additionalProperties": false
             },
-            "minItems": 1,
-            "description": "Recipe steps in order, the same shape bake accepts."
+            "description": "Steps in order, as bake takes them."
           }
         },
         "required": [
@@ -517,7 +467,7 @@
       },
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
         "openWorldHint": false
       },
@@ -528,7 +478,7 @@
     {
       "name": "load_recipe",
       "title": "Load recipe",
-      "description": "Return a previously saved recipe. Pass the recipe array to bake to run it. The name match ignores case.",
+      "description": "Return the steps of a saved recipe, to read or change them. To only run it, give bake its name.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -556,10 +506,11 @@
     {
       "name": "list_recipes",
       "title": "List recipes",
-      "description": "List saved recipe names and how many steps each one has.",
+      "description": "Saved recipe names and how many steps each has.",
       "inputSchema": {
         "type": "object",
         "properties": {},
+        "additionalProperties": false,
         "$schema": "http://json-schema.org/draft-07/schema#"
       },
       "annotations": {
@@ -575,7 +526,7 @@
     {
       "name": "delete_recipe",
       "title": "Delete recipe",
-      "description": "Remove one saved recipe from disk. The name match ignores case.",
+      "description": "Remove a saved recipe from disk.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -599,6 +550,126 @@
       "execution": {
         "taskSupport": "forbidden"
       }
+    },
+    {
+      "name": "enable_operations",
+      "title": "Enable operations",
+      "description": "Add named operations as tools of their own, called cc_<name>, for this session. run_operation already runs every operation, so this only helps with one you call many times.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "description": "Operation names."
+          }
+        },
+        "required": [
+          "names"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "disable_operations",
+      "title": "Disable operations",
+      "description": "Remove tools that enable_operations added.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "description": "Operation names."
+          }
+        },
+        "required": [
+          "names"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "enable_category",
+      "title": "Enable category",
+      "description": "Add every operation in a category as a cc_ tool. Some categories have over 50, which fills the tool list. Prefer enable_operations.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Category name, such as Hashing."
+          }
+        },
+        "required": [
+          "category"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "disable_category",
+      "title": "Disable category",
+      "description": "Remove tools that enable_category added.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Category name."
+          }
+        },
+        "required": [
+          "category"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
     }
   ],
   "mountedTools": {
@@ -611,6 +682,6 @@
       "disable_category",
       "disable_operations"
     ],
-    "arguments": "input, inputEncoding, inputPath, and outputPath, plus one field for each CyberChef argument. The field name is the argument name. Argument definitions are in operations.json."
+    "arguments": "input, inputEncoding, inputPath, outputPath, and overwrite, plus one field for each CyberChef argument. The field name is the argument name. Argument definitions are in operations.json."
   }
 }
