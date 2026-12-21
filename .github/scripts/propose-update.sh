@@ -30,4 +30,8 @@ git push origin "$branch"
   echo
   echo "[Open the pull request]($REPO_URL/compare/$BASE...$branch?expand=1). That runs the tests on every platform."
 } > "$UPDATE/issue.md"
-gh issue create --title "CyberChef $VERSION is out" --body-file "$UPDATE/issue.md"
+if ! gh issue create --title "CyberChef $VERSION is out" --body-file "$UPDATE/issue.md"; then
+  # The branch marks the release as proposed, so without an issue nobody would hear of it.
+  git push origin --delete "$branch"
+  exit 1
+fi
